@@ -9,6 +9,7 @@ import threading
 import time
 import unicodedata
 import uuid
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
@@ -20,7 +21,11 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-import fitz  # PyMuPDF
+try:
+    import fitz  # PyMuPDF ưu tiên tốc độ cao
+except ImportError:
+    fitz = None
+
 import torch
 from docx import Document as DocxDocument
 from docx.oxml.table import CT_Tbl
@@ -36,6 +41,7 @@ DATA_PATH = str(BASE_DIR / "data")
 DB_PATH = str(BASE_DIR / "chroma_db")
 DEPT_FILE = BASE_DIR / "departments.json"
 DEPARTMENTS_PATH = str(DEPT_FILE)
+ROOT_FOLDER_SENTINEL = "__root__"
 
 _HF_MODEL_CACHE_DIR = os.path.join(
     os.getenv("HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface")),
@@ -49,13 +55,16 @@ if os.path.isdir(_HF_MODEL_CACHE_DIR):
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".csv"}
 TEMP_SKIP_EXTENSIONS = {".tmp", ".temp", ".part", ".crdownload", ".lock", ".bak", ".swp"}
 
-MAX_CHUNK_CHARS = 950
+MAX_CHUNK_CHARS = 1000
+CHUNK_OVERLAP_CHARS = 150
 OVERLAP_LINES = 1
 MAX_OCR_PAGES_PER_FILE = 30
+MIN_PDF_PAGE_CHARS = 30
 
 _VIETNAMESE_OCR_READER = None
 _OCR_INIT_FAILED = False
 _SHARED_INGEST_EMBEDDINGS = None
+_EMBEDDING_QUANTIZED_READY = False
 _EMBEDDING_INIT_LOCK = threading.Lock()
 _KB_CHANGE_LISTENERS = []
 
@@ -70,51 +79,101 @@ def _embedding_thread_count() -> int:
     return min(8, max(4, (os.cpu_count() or 4) // 2 + 2))
 
 
+def _optimize_sentence_transformer_backend(emb_wrapper, use_cuda: bool) -> None:
+    """Tối ưu mô hình nhúng: dùng FP16 trên CUDA GPU hoặc Dynamic Quantization INT8 trên CPU."""
+    global _EMBEDDING_QUANTIZED_READY
+    if _EMBEDDING_QUANTIZED_READY or emb_wrapper is None:
+        return
+    client = getattr(emb_wrapper, "_client", None) or getattr(emb_wrapper, "client", None)
+    if client is None:
+        return
+    try:
+        if use_cuda:
+            client.half()
+            _EMBEDDING_QUANTIZED_READY = True
+            return
+        first_mod = client[0] if len(client) > 0 else None
+        auto_model = getattr(first_mod, "auto_model", None) if first_mod is not None else None
+        if auto_model is not None:
+            auto_model.eval()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                first_mod.auto_model = torch.ao.quantization.quantize_dynamic(
+                    auto_model,
+                    {torch.nn.Linear},
+                    dtype=torch.qint8,
+                )
+            _EMBEDDING_QUANTIZED_READY = True
+    except Exception as quant_err:
+        print(f"[EMBED-OPT] Giữ chế độ FP32 tiêu chuẩn ({quant_err})")
+
+
 def set_shared_embedding_model(model) -> None:
     """Đăng ký bản vietnamese-bi-encoder duy nhất đang giữ nóng trong RAM để dùng chung cho cả nạp tệp và truy vấn."""
     global _SHARED_INGEST_EMBEDDINGS
     if model is not None:
         _SHARED_INGEST_EMBEDDINGS = model
+        _optimize_sentence_transformer_backend(model, use_cuda=torch.cuda.is_available())
 
 
 def get_ingest_embedding_model():
-    """Singleton vietnamese-bi-encoder giữ nóng trong RAM (dùng chung với rag.py, không nạp bản sao thứ hai)."""
+    """Singleton vietnamese-bi-encoder giữ nóng trong RAM (CPU INT8 dynamic quantization / GPU FP16)."""
     global _SHARED_INGEST_EMBEDDINGS
     if _SHARED_INGEST_EMBEDDINGS is not None:
         return _SHARED_INGEST_EMBEDDINGS
     with _EMBEDDING_INIT_LOCK:
         if _SHARED_INGEST_EMBEDDINGS is not None:
             return _SHARED_INGEST_EMBEDDINGS
-        try:
-            torch.set_num_threads(_embedding_thread_count())
-        except Exception:
-            pass
+        use_cuda = torch.cuda.is_available()
+        if not use_cuda:
+            try:
+                torch.set_num_threads(_embedding_thread_count())
+            except Exception:
+                pass
         has_local_cache = os.path.isdir(os.path.join(_HF_MODEL_CACHE_DIR, "snapshots"))
-        model_kwargs = {"device": "cpu"}
+        model_kwargs = {"device": "cuda" if use_cuda else "cpu"}
         if has_local_cache:
             model_kwargs["local_files_only"] = True
-        _SHARED_INGEST_EMBEDDINGS = HuggingFaceEmbeddings(
+        emb = HuggingFaceEmbeddings(
             model_name="bkai-foundation-models/vietnamese-bi-encoder",
             model_kwargs=model_kwargs,
             encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
         )
+        _optimize_sentence_transformer_backend(emb, use_cuda=use_cuda)
+        _SHARED_INGEST_EMBEDDINGS = emb
     return _SHARED_INGEST_EMBEDDINGS
 
 
-def encode_texts_batched(texts: list[str], batch_size: int = 32, embeddings_model=None) -> list[list[float]]:
-    """Nhúng toàn bộ danh sách văn bản bằng model.encode() theo lô (batch_size=32) sắp xếp theo độ dài để tối đa hóa tốc độ CPU."""
-    if not texts:
+def encode_texts_batched(
+    texts: list[str],
+    batch_size: int = 32,
+    embeddings_model=None,
+    progress_callback=None,
+) -> list[list[float]]:
+    """
+    Nhúng danh sách văn bản theo lô batch_size=32 trong torch.inference_mode():
+    - Sắp xếp tạm theo độ dài chuỗi để giảm padding thừa rồi khôi phục đúng thứ tự gốc.
+    - Gọi progress_callback(done_chunks, total_chunks) sau mỗi lô để cập nhật thanh % thực tế.
+    """
+    total_inputs = len(texts)
+    if total_inputs == 0:
         return []
-    try:
-        torch.set_num_threads(_embedding_thread_count())
-    except Exception:
-        pass
+    if not torch.cuda.is_available():
+        try:
+            torch.set_num_threads(_embedding_thread_count())
+        except Exception:
+            pass
     model = embeddings_model or get_ingest_embedding_model()
     client = getattr(model, "_client", None) or getattr(model, "client", None)
     if client is None:
-        return [list(map(float, v)) for v in model.embed_documents(texts)]
+        out_vecs: list[list[float]] = []
+        for start in range(0, total_inputs, batch_size):
+            sub = texts[start : start + batch_size]
+            out_vecs.extend(list(map(float, v)) for v in model.embed_documents(sub))
+            if callable(progress_callback):
+                progress_callback(min(start + len(sub), total_inputs), total_inputs)
+        return out_vecs
 
-    # Khử trùng lặp chuỗi và sắp xếp theo độ dài để giảm padding thừa khi chạy batch_size=32
     unique_texts: list[str] = []
     uniq_idx_map: dict[str, int] = {}
     back_indices: list[int] = []
@@ -126,41 +185,63 @@ def encode_texts_batched(texts: list[str], batch_size: int = 32, embeddings_mode
             unique_texts.append(txt)
         back_indices.append(idx)
 
-    length_order = sorted(range(len(unique_texts)), key=lambda i: len(unique_texts[i]))
+    total_unique = len(unique_texts)
+    length_order = sorted(range(total_unique), key=lambda i: len(unique_texts[i]))
     sorted_unique = [unique_texts[i] for i in length_order]
 
+    sorted_rows: list[list[float]] = []
+    eff_batch = max(1, int(batch_size or 32))
     with torch.inference_mode():
-        sorted_vecs = client.encode(
-            sorted_unique,
-            batch_size=batch_size,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        )
+        for b_start in range(0, total_unique, eff_batch):
+            batch_slice = sorted_unique[b_start : b_start + eff_batch]
+            batch_vecs = client.encode(
+                batch_slice,
+                batch_size=eff_batch,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            sorted_rows.extend(batch_vecs.tolist())
+            if callable(progress_callback):
+                done_u = min(b_start + len(batch_slice), total_unique)
+                scaled_done = round(done_u * total_inputs / max(total_unique, 1))
+                progress_callback(scaled_done, total_inputs)
 
-    sorted_rows = sorted_vecs.tolist()
-    unsorted_rows: list[list[float]] = [None] * len(unique_texts)  # type: ignore[list-item]
+    unsorted_rows: list[list[float]] = [None] * total_unique  # type: ignore[list-item]
     for sorted_pos, orig_idx in enumerate(length_order):
         unsorted_rows[orig_idx] = sorted_rows[sorted_pos]
     return [unsorted_rows[i] for i in back_indices]
 
 
-def embed_and_add_chunks(vector_db, chunks: list, batch_size: int = 32, add_batch: int = 256) -> float:
-    """Nhúng vector theo lô rồi ghi thẳng vào ChromaDB; trả về số giây nhúng + ghi chỉ mục."""
+def embed_and_add_chunks(
+    vector_db,
+    chunks: list,
+    batch_size: int = 32,
+    add_batch: int = 200,
+    progress_callback=None,
+) -> float:
+    """Nhúng vector theo lô batch_size=32 và bulk upsert vào ChromaDB theo lô lớn (200 chunks/lần)."""
     if not chunks:
         return 0.0
     t0 = time.perf_counter()
     model = getattr(vector_db, "_embedding_function", None) or get_ingest_embedding_model()
     texts = [c.page_content for c in chunks]
-    vectors = encode_texts_batched(texts, batch_size=batch_size, embeddings_model=model)
+    vectors = encode_texts_batched(
+        texts,
+        batch_size=batch_size,
+        embeddings_model=model,
+        progress_callback=progress_callback,
+    )
     ids = [str(uuid.uuid4()) for _ in chunks]
     metadatas = [dict(c.metadata or {}) for c in chunks]
-    for i in range(0, len(chunks), add_batch):
-        vector_db._collection.add(
-            ids=ids[i:i + add_batch],
-            embeddings=vectors[i:i + add_batch],
-            documents=texts[i:i + add_batch],
-            metadatas=metadatas[i:i + add_batch],
+    upsert_fn = getattr(vector_db._collection, "upsert", None) or vector_db._collection.add
+    step = max(128, min(256, int(add_batch or 200)))
+    for i in range(0, len(chunks), step):
+        upsert_fn(
+            ids=ids[i : i + step],
+            embeddings=vectors[i : i + step],
+            documents=texts[i : i + step],
+            metadatas=metadatas[i : i + step],
         )
     return round(time.perf_counter() - t0, 4)
 
@@ -228,16 +309,32 @@ def match_department_for_file(filename: str, departments: dict = None, content_p
     return fallback_key, fallback_info
 
 
+_TOC_DOT_LEADER_LINE_RE = re.compile(r"^.{2,130}?(?:(?:\.\s*){5,}|…{2,}|_{5,})\s*\d{1,4}\s*$")
+_INLINE_DOT_LEADER_RE = re.compile(r"(?:(?:\.\s*){4,}|…{3,})")
+
+
 def clean_text(text: str) -> str:
-    """Làm sạch tổng quát văn bản Unicode NFC, nối từ gãy dòng và chuẩn hóa khoảng trắng."""
+    """Làm sạch tổng quát văn bản Unicode NFC, loại bỏ chuỗi dấu chấm mục lục dài, nối từ gãy dòng và chuẩn hóa khoảng trắng."""
     if not text:
         return ""
     text = unicodedata.normalize("NFC", str(text))
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
     text = re.sub(r"(\w+)\s*-\s*\n\s*(\w+)", r"\1\2", text)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    cleaned_lines = []
+    for raw_ln in text.splitlines():
+        ln = re.sub(r"[ \t]+", " ", raw_ln).strip()
+        if not ln:
+            cleaned_lines.append("")
+            continue
+        if _TOC_DOT_LEADER_LINE_RE.match(ln):
+            continue
+        ln = _INLINE_DOT_LEADER_RE.sub(" ", ln)
+        ln = re.sub(r"[ \t]{2,}", " ", ln).strip()
+        if ln:
+            cleaned_lines.append(ln)
+    joined = "\n".join(cleaned_lines)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
 
 
 def _clean_cell_text(val) -> str:
@@ -1004,18 +1101,27 @@ def _units_to_logical_chunks(
             size_exceeded = bool(buf_lines and (buf_len + len(piece) + 1 > max_chars))
 
             if section_changed or mode_changed or size_exceeded:
-                overlap_seed = []
-                if not section_changed and not is_tbl and not buf_has_table and OVERLAP_LINES > 0 and buf_lines:
-                    last_ln = buf_lines[-1]
-                    if len(last_ln) <= 220:
-                        overlap_seed = [last_ln]
+                overlap_seed: list[str] = []
+                if not section_changed and not is_tbl and not buf_has_table and CHUNK_OVERLAP_CHARS > 0 and buf_lines:
+                    acc_len = 0
+                    rev_seed: list[str] = []
+                    for prev_ln in reversed(buf_lines):
+                        if acc_len + len(prev_ln) <= CHUNK_OVERLAP_CHARS or (not rev_seed and len(prev_ln) <= 240):
+                            rev_seed.append(prev_ln)
+                            acc_len += len(prev_ln) + 1
+                            if acc_len >= CHUNK_OVERLAP_CHARS:
+                                break
+                        else:
+                            break
+                    overlap_seed = list(reversed(rev_seed))
                 _flush()
                 buf_page = u_page
                 buf_section = u_sec
                 buf_has_table = is_tbl
-                if overlap_seed and (len(overlap_seed[0]) + len(piece) + 1 <= max_chars):
+                seed_total = sum(len(x) + 1 for x in overlap_seed)
+                if overlap_seed and (seed_total + len(piece) <= max_chars):
                     buf_lines.extend(overlap_seed)
-                    buf_len = sum(len(x) + 1 for x in buf_lines)
+                    buf_len = seed_total
 
             if not buf_lines:
                 buf_page = u_page
@@ -1147,6 +1253,29 @@ def extract_structured_units_from_file(file_path: str) -> tuple[list[dict], dict
     used_ocr = False
 
     if ext == ".pdf":
+        if fitz is None:
+            # Fallback an toàn nếu môi trường thiếu PyMuPDF
+            try:
+                from pypdf import PdfReader  # type: ignore
+
+                reader = PdfReader(file_path)
+                raw_pages = [(idx + 1, clean_text(pg.extract_text() or "")) for idx, pg in enumerate(reader.pages)]
+                raw_pages = [(p_num, txt) for p_num, txt in raw_pages if len(re.sub(r"\s+", "", txt)) >= MIN_PDF_PAGE_CHARS]
+                head_text = "\n".join(txt for _, txt in raw_pages[:2])
+                doc_title = extract_doc_title(head_text, filename)
+                doc_year = extract_doc_year(head_text, file_path)
+                doc_code = extract_doc_code(head_text, filename)
+                doc_label = _build_doc_display_label(filename, doc_title)
+                state = _UniversalDocumentState(doc_label=doc_label)
+                for p_num, txt in raw_pages:
+                    for ln in txt.splitlines():
+                        if ln.strip():
+                            state.feed_text_line(ln, p_num)
+                state.flush_pending_row()
+                return state.units, {"title": doc_title, "year": doc_year, "doc_code": doc_code, "doc_label": doc_label, "preview": head_text}, False
+            except Exception as fb_err:
+                raise RuntimeError(f"Không thể đọc PDF '{filename}': {fb_err}") from fb_err
+
         doc = fitz.open(file_path)
         raw_head_pages = []
         ocr_pages_count = 0
@@ -1155,37 +1284,59 @@ def extract_structured_units_from_file(file_path: str) -> tuple[list[dict], dict
         for pno in range(len(doc)):
             page = doc[pno]
             raw_txt = page.get_text("text") or ""
+            non_ws_len = len(re.sub(r"\s+", "", raw_txt))
+
+            # Bỏ qua ngay trang trống hoặc trang quá ít ký tự (< 30 ký tự) không chứa ảnh scan
+            if non_ws_len < MIN_PDF_PAGE_CHARS and not page.get_images(full=False):
+                continue
+
             if _page_needs_ocr(raw_txt):
                 if ocr_pages_count < MAX_OCR_PAGES_PER_FILE:
                     ocr_pages_count += 1
                     used_ocr = True
                     print(f"[OCR] Nhận diện tự động trang {pno + 1} của {filename} (200 DPI)...")
                     ocr_txt = _ocr_pdf_page(page)
-                    page_payloads.append(("ocr", pno + 1, ocr_txt, []))
-                    if pno < 2 and ocr_txt:
-                        raw_head_pages.append(ocr_txt)
+                    if len(re.sub(r"\s+", "", ocr_txt)) >= MIN_PDF_PAGE_CHARS:
+                        page_payloads.append(("ocr", pno + 1, ocr_txt, []))
+                        if pno < 2:
+                            raw_head_pages.append(ocr_txt)
                 continue
 
-            if pno < 2 and raw_txt.strip():
-                raw_head_pages.append(raw_txt)
+            cleaned_page_txt = clean_text(raw_txt)
+            if len(re.sub(r"\s+", "", cleaned_page_txt)) < MIN_PDF_PAGE_CHARS:
+                continue
+
+            if pno < 2 and cleaned_page_txt:
+                raw_head_pages.append(cleaned_page_txt)
 
             table_items = []
             table_bboxes = []
+            # Chỉ quét find_tables() khi trang có nét kẻ bảng/khung hình học để tăng tốc 5-10x trên giáo trình dài
             try:
-                found_tabs = page.find_tables()
-                for t in found_tabs.tables:
-                    ex = t.extract()
-                    if ex and len(ex) >= 1 and max((len(r) for r in ex), default=0) >= 2:
-                        tb = tuple(float(v) for v in t.bbox)
-                        table_bboxes.append(tb)
-                        table_items.append(("table", tb[1], ex))
+                has_rulings = len(page.get_drawings()) >= 4
+                if has_rulings:
+                    found_tabs = page.find_tables()
+                    for t in found_tabs.tables:
+                        ex = t.extract()
+                        if ex and len(ex) >= 1 and max((len(r) for r in ex), default=0) >= 2:
+                            tb = tuple(float(v) for v in t.bbox)
+                            table_bboxes.append(tb)
+                            table_items.append(("table", tb[1], ex))
             except Exception:
                 table_items = []
                 table_bboxes = []
 
-            line_items = [("line", ly0, ltxt) for ly0, ltxt in _extract_pdf_lines_outside_tables(page, table_bboxes)]
-            combined_items = sorted(line_items + table_items, key=lambda x: x[1])
-            page_payloads.append(("native", pno + 1, raw_txt, combined_items))
+            if table_bboxes:
+                line_items = [("line", ly0, ltxt) for ly0, ltxt in _extract_pdf_lines_outside_tables(page, table_bboxes)]
+                combined_items = sorted(line_items + table_items, key=lambda x: x[1])
+            else:
+                # Đường dẫn siêu tốc cho trang văn xuôi thuần: đọc trực tiếp theo block tọa độ Y
+                blocks = page.get_text("blocks") or []
+                text_blocks = [b for b in blocks if len(b) >= 5 and (len(b) < 7 or b[6] == 0) and str(b[4]).strip()]
+                text_blocks.sort(key=lambda b: (round(float(b[1]), 1), float(b[0])))
+                combined_items = [("line", float(b[1]), str(b[4])) for b in text_blocks]
+
+            page_payloads.append(("native", pno + 1, cleaned_page_txt, combined_items))
 
         doc.close()
 
@@ -1212,44 +1363,52 @@ def extract_structured_units_from_file(file_path: str) -> tuple[list[dict], dict
         return state.units, {"title": doc_title, "year": doc_year, "doc_code": doc_code, "doc_label": doc_label, "preview": preview_text}, used_ocr
 
     if ext == ".docx":
+        # Duyệt ĐÚNG 1 LƯỢT duy nhất qua doc.element.body để lấy tuần tự đoạn văn & bảng biểu tốc độ cao
         word_doc = DocxDocument(file_path)
-        head_paras = []
-        elements = []
+        temp_label = os.path.splitext(filename)[0].replace("_", " ").strip()
+        state = _UniversalDocumentState(doc_label=temp_label)
+        head_paras: list[str] = []
+        approx_chars = 0
+        logical_page = 1
+
         for child in word_doc.element.body.iterchildren():
             if isinstance(child, CT_P):
-                txt = unicodedata.normalize("NFC", Paragraph(child, word_doc).text or "").strip()
-                if txt:
-                    elements.append(("para", txt))
-                    if len(head_paras) < 20:
-                        head_paras.append(txt)
+                raw_p = "".join(child.itertext())
+                txt = clean_text(raw_p)
+                if not txt:
+                    continue
+                if len(head_paras) < 20:
+                    head_paras.append(txt)
+                state.feed_text_line(txt, logical_page)
+                approx_chars += len(txt)
             elif isinstance(child, CT_Tbl):
                 grid = _extract_docx_table_grid(Table(child, word_doc))
-                if grid:
-                    elements.append(("table", grid))
-                    if len(head_paras) < 10:
-                        for r in grid[:3]:
-                            head_paras.append(" ".join(c for c in r if c))
+                if not grid:
+                    continue
+                if len(head_paras) < 10:
+                    for r in grid[:3]:
+                        head_paras.append(" ".join(c for c in r if c))
+                state.feed_table_grid(grid, logical_page)
+                approx_chars += sum(len(" ".join(r)) for r in grid)
 
+            if approx_chars >= 2400:
+                logical_page += 1
+                approx_chars = 0
+
+        state.flush_pending_row()
         head_text = clean_text("\n".join(head_paras))
         doc_title = extract_doc_title(head_text, filename)
         doc_year = extract_doc_year(head_text, file_path)
         doc_code = extract_doc_code(head_text, filename)
         doc_label = _build_doc_display_label(filename, doc_title)
 
-        state = _UniversalDocumentState(doc_label=doc_label)
-        approx_chars = 0
-        logical_page = 1
-        for kind, payload in elements:
-            if kind == "para":
-                state.feed_text_line(payload, logical_page)
-                approx_chars += len(payload)
-            else:
-                state.feed_table_grid(payload, logical_page)
-                approx_chars += sum(len(" ".join(r)) for r in payload)
-            if approx_chars >= 2400:
-                logical_page += 1
-                approx_chars = 0
-        state.flush_pending_row()
+        if doc_label != temp_label:
+            old_prefix = f"[Tài liệu: {temp_label}]"
+            new_prefix = f"[Tài liệu: {doc_label}]"
+            for u in state.units:
+                if u.get("is_table_row") and str(u.get("text", "")).startswith(old_prefix):
+                    u["text"] = new_prefix + u["text"][len(old_prefix) :]
+
         return state.units, {"title": doc_title, "year": doc_year, "doc_code": doc_code, "doc_label": doc_label, "preview": head_text}, False
 
     if ext == ".xlsx":
@@ -1440,8 +1599,8 @@ def sanitize_folder_path(raw_path: str) -> str:
 
 def folder_display_label(folder_name: str) -> str:
     norm = str(folder_name or "").replace("\\", "/").strip("/")
-    if not norm:
-        return "Chưa phân loại"
+    if not norm or norm.lower() == ROOT_FOLDER_SENTINEL:
+        return "Ngoài thư mục (Gốc)"
     leaf = norm.split("/")[-1]
     return DEFAULT_FOLDERS.get(leaf) or leaf.replace("_", " ")
 
@@ -1738,10 +1897,7 @@ def create_vector_db() -> dict:
     if os.path.exists(temp_db_path):
         shutil.rmtree(temp_db_path, ignore_errors=True)
 
-    try:
-        organize_root_files_into_folders(DATA_PATH)
-    except Exception as org_err:
-        print(f"[ORGANIZE] Bỏ qua bước tự phân loại: {org_err}")
+    ensure_default_folders(DATA_PATH, only_if_empty=True)
 
     departments = load_departments(DEPARTMENTS_PATH)
     chunks: list[Document] = []
@@ -1829,12 +1985,8 @@ def sync_knowledge_base_from_data_dir(vector_db=None, data_dir: str | None = Non
             collection_metadata={"hnsw:space": "cosine"},
         )
 
+    # Bảo toàn nguyên vẹn các tệp lưu trực tiếp ở thư mục gốc data/ (folder == "") — không tự đẩy vào Van_ban_khac
     moved_root: list[dict] = []
-    if os.path.abspath(target_data_dir) == os.path.abspath(DATA_PATH):
-        try:
-            moved_root = organize_root_files_into_folders(target_data_dir)
-        except Exception as org_err:
-            print(f"[ORGANIZE] Bỏ qua bước tự phân loại: {org_err}")
 
     departments = load_departments(DEPARTMENTS_PATH)
     disk_files: dict[str, tuple[str, float, str]] = {}
@@ -1873,7 +2025,8 @@ def sync_knowledge_base_from_data_dir(vector_db=None, data_dir: str | None = Non
             except (TypeError, ValueError):
                 pass
         if src not in folder_by_src:
-            folder_by_src[src] = meta_dict.get("category") or (meta_dict.get("folder") if "folder" in meta_dict else None)
+            raw_fld = meta_dict.get("folder") if "folder" in meta_dict else meta_dict.get("category")
+            folder_by_src[src] = str(raw_fld or "")
 
     added, updated, deleted, skipped, folder_synced = [], [], [], [], []
     file_timings: dict[str, dict] = {}

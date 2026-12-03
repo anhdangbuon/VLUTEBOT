@@ -285,16 +285,27 @@ _UPLOAD_PROGRESS_STATE: dict[str, Any] = {
     "active": False,
     "stage": "idle",
     "stage_label": "Sẵn sàng",
+    "percent": 0,
     "filenames": [],
     "started_at": 0.0,
 }
 
 
-def _set_upload_progress(active: bool, stage: str, stage_label: str, filenames: list[str] | None = None) -> None:
+def _set_upload_progress(
+    active: bool,
+    stage: str,
+    stage_label: str,
+    filenames: list[str] | None = None,
+    percent: int | None = None,
+) -> None:
     with _upload_progress_lock:
         _UPLOAD_PROGRESS_STATE["active"] = active
         _UPLOAD_PROGRESS_STATE["stage"] = stage
         _UPLOAD_PROGRESS_STATE["stage_label"] = stage_label
+        if percent is not None:
+            _UPLOAD_PROGRESS_STATE["percent"] = max(0, min(100, int(percent)))
+        elif not active:
+            _UPLOAD_PROGRESS_STATE["percent"] = 0
         if filenames is not None:
             _UPLOAD_PROGRESS_STATE["filenames"] = list(filenames)
         if active and _UPLOAD_PROGRESS_STATE.get("started_at", 0.0) <= 0.0:
@@ -341,8 +352,8 @@ def _normalize_rel_folder(folder_path: str) -> str:
 
 def _resolve_folder_label(folder_name: str, store: dict[str, Any] | None = None) -> str:
     norm = _normalize_rel_folder(folder_name)
-    if not norm:
-        return "Chưa phân loại"
+    if not norm or norm.lower() == "__root__":
+        return "Ngoài thư mục (Gốc)"
     st = store if store is not None else _load_telemetry_store()
     labels = st.get("folder_labels") or {}
     custom = labels.get(norm)
@@ -353,8 +364,8 @@ def _resolve_folder_label(folder_name: str, store: dict[str, Any] | None = None)
 
 def _resolve_folder_full_label(folder_name: str, store: dict[str, Any] | None = None) -> str:
     norm = _normalize_rel_folder(folder_name)
-    if not norm:
-        return "Chưa phân loại"
+    if not norm or norm.lower() == "__root__":
+        return "Ngoài thư mục (Gốc)"
     st = store if store is not None else _load_telemetry_store()
     parts = [p for p in norm.split("/") if p]
     labels_out: list[str] = []
@@ -1365,9 +1376,29 @@ def admin_logout(request: Request, _admin: str = Depends(require_admin_auth)):
 def admin_list_documents(folder: str | None = None, _admin: str = Depends(require_admin_auth)):
     overview = _build_admin_overview_and_documents()
     if folder is not None:
-        wanted = _find_existing_folder(folder) if folder else ""
-        overview["documents"] = [d for d in overview["documents"] if d.get("folder") == (wanted or "")]
+        raw_f = str(folder).strip()
+        if not raw_f or raw_f.lower() == "__root__":
+            overview["documents"] = [d for d in overview["documents"] if (d.get("folder") or "") == ""]
+        else:
+            wanted = _find_existing_folder(raw_f)
+            if wanted is None:
+                overview["documents"] = []
+            else:
+                overview["documents"] = [d for d in overview["documents"] if d.get("folder") == wanted]
     return overview
+
+
+@app.get("/api/admin/tree")
+def admin_get_tree(_admin: str = Depends(require_admin_auth)):
+    overview = _build_admin_overview_and_documents()
+    root_docs = [d for d in overview["documents"] if (d.get("folder") or "") == ""]
+    return {
+        "status": "ok",
+        "kpis": overview["kpis"],
+        "folders": overview["folders"],
+        "root_documents": root_docs,
+        "documents": overview["documents"],
+    }
 
 
 @app.get("/api/admin/upload-progress")
@@ -1379,6 +1410,7 @@ def admin_get_upload_progress(_admin: str = Depends(require_admin_auth)):
             "active": bool(_UPLOAD_PROGRESS_STATE.get("active", False)),
             "stage": str(_UPLOAD_PROGRESS_STATE.get("stage", "idle")),
             "stage_label": str(_UPLOAD_PROGRESS_STATE.get("stage_label", "Sẵn sàng")),
+            "percent": int(_UPLOAD_PROGRESS_STATE.get("percent", 0)),
             "filenames": list(_UPLOAD_PROGRESS_STATE.get("filenames") or []),
             "elapsed_sec": elapsed,
         }
@@ -1659,6 +1691,7 @@ def _generate_keep_both_filename(raw_name: str, data_root: str, extra_taken: set
 
 
 @app.post("/api/admin/documents/upload")
+@app.post("/api/admin/upload")
 async def admin_upload_documents(
     files: list[UploadFile] = File(...),
     folder: str = Form(""),
@@ -1667,7 +1700,7 @@ async def admin_upload_documents(
     conflict_mode: str = Form("overwrite"),
     _admin: str = Depends(require_admin_auth),
 ):
-    """Tải 1 hoặc nhiều tệp. Hỗ trợ conflict_mode='overwrite' (ghi đè bản cũ) hoặc 'keep_both' (tự đổi sang ten_file (1).ext)."""
+    """Tải 1 hoặc nhiều tệp. Hỗ trợ folder='__root__' (lưu trực tiếp ở thư mục gốc data/ với folder='') và conflict_mode='overwrite'|'keep_both'."""
     if not files:
         raise HTTPException(status_code=400, detail="Chưa chọn tệp tài liệu nào để tải lên.")
 
@@ -1679,13 +1712,15 @@ async def admin_upload_documents(
     if mode not in ("overwrite", "keep_both"):
         mode = "overwrite"
 
+    raw_folder_param = str(folder or "").strip()
+    is_explicit_root = raw_folder_param.lower() == "__root__"
     explicit_folder = ""
-    if (folder or "").strip():
-        resolved = _find_existing_folder(folder)
+    if not is_explicit_root and raw_folder_param:
+        resolved = _find_existing_folder(raw_folder_param)
         if resolved:
             explicit_folder = resolved
         else:
-            explicit_folder = sanitize_folder_path(folder)
+            explicit_folder = sanitize_folder_path(raw_folder_param)
             if not explicit_folder:
                 raise HTTPException(status_code=400, detail="Tên thư mục đích không hợp lệ.")
 
@@ -1721,7 +1756,7 @@ async def admin_upload_documents(
 
     def _process_uploaded_batch():
         t_batch_start = time.perf_counter()
-        _set_upload_progress(True, "reading_ocr", "Đang đọc & OCR", batch_names)
+        _set_upload_progress(True, "reading_ocr", "Đang đọc & tách bảng", batch_names, percent=12)
         try:
             with _AUTO_SYNC_LOCK:
                 chain = get_cached_rag_chain()
@@ -1730,14 +1765,18 @@ async def admin_upload_documents(
 
                 parsed_batches: list[tuple[str, str, list, dict[str, Any]]] = []
                 total_parse = 0.0
-                for fname, stage_path in staged:
+                for f_idx, (fname, stage_path) in enumerate(staged, start=1):
                     new_chunks, f_meta = build_chunks_for_file_timed(stage_path, departments, folder_override="")
                     total_parse += float(f_meta.get("parse_ocr_sec", 0.0))
                     if not new_chunks:
                         raise HTTPException(status_code=422, detail=f"Không trích xuất được nội dung văn bản từ tệp '{fname}'.")
                     parsed_batches.append((fname, stage_path, new_chunks, f_meta))
+                    read_pct = 12 + int(23 * f_idx / max(len(staged), 1))
+                    _set_upload_progress(True, "reading_ocr", f"Đã đọc & chia {len(new_chunks)} chunks", batch_names, percent=read_pct)
 
-                _set_upload_progress(True, "embedding", "Đang nhúng vector", batch_names)
+                grand_total_chunks = max(sum(len(x[2]) for x in parsed_batches), 1)
+                embedded_so_far = 0
+                _set_upload_progress(True, "embedding", f"Đang nhúng vector (0/{grand_total_chunks} chunks)", batch_names, percent=36)
                 per_file_stats: dict[str, dict[str, Any]] = {}
                 total_embed = 0.0
                 total_new_chunks = 0
@@ -1745,7 +1784,9 @@ async def admin_upload_documents(
                 for fname, stage_path, new_chunks, f_meta in parsed_batches:
                     p_sec = float(f_meta.get("parse_ocr_sec", 0.0))
                     avail_folders = list_data_folders(DATA_PATH)
-                    if explicit_folder:
+                    if is_explicit_root:
+                        target_folder = ""
+                    elif explicit_folder:
                         target_folder = explicit_folder
                     elif auto_classify:
                         preview_text = " ".join(c.page_content for c in new_chunks[:6])
@@ -1756,18 +1797,17 @@ async def admin_upload_documents(
                             available_folders=avail_folders,
                         )
                     else:
-                        target_folder = avail_folders[0] if avail_folders else "Van_ban_khac"
-                    if not explicit_folder and avail_folders and target_folder not in avail_folders:
+                        target_folder = ""
+
+                    if not is_explicit_root and not explicit_folder and auto_classify and avail_folders and target_folder not in avail_folders:
                         target_folder = "Van_ban_khac" if "Van_ban_khac" in avail_folders else avail_folders[0]
 
                     old_path = find_data_file_path(fname, DATA_PATH)
                     old_source_name = os.path.basename(old_path) if old_path else fname
-                    if mode == "overwrite" and old_path and not explicit_folder:
-                        existing_rel = get_file_folder(old_path, DATA_PATH)
-                        if existing_rel:
-                            target_folder = existing_rel
+                    if mode == "overwrite" and old_path and not is_explicit_root and not explicit_folder and not auto_classify:
+                        target_folder = get_file_folder(old_path, DATA_PATH)
 
-                    target_dir = os.path.join(DATA_PATH, *target_folder.split("/"))
+                    target_dir = os.path.join(DATA_PATH, *target_folder.split("/")) if target_folder else DATA_PATH
                     os.makedirs(target_dir, exist_ok=True)
                     dest_path = os.path.join(target_dir, fname)
                     if mode == "overwrite" and old_path and os.path.abspath(old_path) != os.path.abspath(dest_path) and os.path.isfile(old_path):
@@ -1781,7 +1821,28 @@ async def admin_upload_documents(
                         vdb.delete(where={"source": fname})
                         if old_source_name and old_source_name != fname:
                             vdb.delete(where={"source": old_source_name})
-                    e_sec = embed_and_add_chunks(vdb, new_chunks, batch_size=32)
+
+                    base_done = embedded_so_far
+
+                    def _on_batch_progress(done_in_file: int, _total_in_file: int) -> None:
+                        cur_done = min(grand_total_chunks, base_done + done_in_file)
+                        pct = 36 + int(58 * cur_done / grand_total_chunks)
+                        _set_upload_progress(
+                            True,
+                            "embedding",
+                            f"Đang nhúng vector ({cur_done}/{grand_total_chunks} chunks)",
+                            batch_names,
+                            percent=pct,
+                        )
+
+                    e_sec = embed_and_add_chunks(
+                        vdb,
+                        new_chunks,
+                        batch_size=32,
+                        add_batch=200,
+                        progress_callback=_on_batch_progress,
+                    )
+                    embedded_so_far += len(new_chunks)
 
                     total_embed += e_sec
                     total_new_chunks += len(new_chunks)
@@ -1904,10 +1965,17 @@ async def admin_move_documents(body: MoveDocumentsRequest, _admin: str = Depends
 
     def _do_move():
         with _AUTO_SYNC_LOCK:
-            target = _find_existing_folder(body.target_folder)
-            if not target:
-                raise HTTPException(status_code=404, detail=f"Không tìm thấy thư mục đích '{body.target_folder}'.")
-            target_dir = os.path.join(DATA_PATH, *target.split("/"))
+            raw_dest = str(body.target_folder or "").strip()
+            is_root_dest = raw_dest.lower() in ("__root__", "")
+            if is_root_dest:
+                target = ""
+                target_dir = DATA_PATH
+            else:
+                found_target = _find_existing_folder(raw_dest)
+                if not found_target:
+                    raise HTTPException(status_code=404, detail=f"Không tìm thấy thư mục đích '{body.target_folder}'.")
+                target = found_target
+                target_dir = os.path.join(DATA_PATH, *target.split("/"))
             chain = get_cached_rag_chain()
             vdb = chain.vector_db
             moved: list[str] = []

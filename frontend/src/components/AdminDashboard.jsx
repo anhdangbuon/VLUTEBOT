@@ -78,11 +78,12 @@ const MODEL_TOPK_CONFIG = {
   },
 };
 
+// Đồng bộ thứ tự 1-1 với dropdown "1. LLM Sinh Câu Trả Lời"
 const MODEL_TOPK_REFERENCE_LIST = [
-  { id: "local-lm-studio", defaultTopK: 3, range: "2–4", summary: "Offline nhanh, tránh nghẽn prefill" },
+  { id: "openai/gpt-oss-120b", defaultTopK: 8, range: "6–10", summary: "So sánh nhiều bảng biểu" },
   { id: "qwen/qwen3-32b", defaultTopK: 6, range: "5–8", summary: "Cân bằng tốc độ & độ chính xác" },
   { id: "llama-3.3-70b-versatile", defaultTopK: 7, range: "5–8", summary: "Trả lời nhanh, bám sát quy định" },
-  { id: "openai/gpt-oss-120b", defaultTopK: 8, range: "6–10", summary: "So sánh nhiều bảng biểu" },
+  { id: "local-lm-studio", defaultTopK: 3, range: "2–4", summary: "Offline nhanh, tránh nghẽn prefill" },
   { id: "gemini-2.5-flash", defaultTopK: 10, range: "8–12", summary: "Ngữ cảnh lớn, văn bản quy chế dài" },
 ];
 
@@ -277,9 +278,9 @@ export default function AdminDashboard({ branding, onOpenChat }) {
         return next;
       });
       setBatchMoveTarget((prev) => {
-        if (prev && data.folders.some((f) => f.name === prev)) return prev;
+        if (prev === "__root__" || (prev && data.folders.some((f) => f.name === prev))) return prev;
         const firstReal = data.folders.find((f) => f.name);
-        return firstReal ? firstReal.name : "";
+        return firstReal ? firstReal.name : "__root__";
       });
     }
     if (Array.isArray(data.documents)) {
@@ -530,10 +531,12 @@ export default function AdminDashboard({ branding, onOpenChat }) {
     const explicitDest =
       activeFolder !== null
         ? activeFolder
-        : uploadTargetMode !== "__auto__"
-          ? uploadTargetMode
-          : "";
-    const autoClassify = explicitDest === "";
+        : uploadTargetMode === "__root__"
+          ? "__root__"
+          : uploadTargetMode !== "__auto__"
+            ? uploadTargetMode
+            : "";
+    const autoClassify = activeFolder === null && uploadTargetMode === "__auto__";
 
     const batchStartPerf = performance.now();
     if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
@@ -568,8 +571,13 @@ export default function AdminDashboard({ branding, onOpenChat }) {
         const pRes = await adminFetch("/api/admin/upload-progress");
         if (pRes.ok) {
           const pData = await pRes.json();
-          if (pData.active && pData.stage_label) {
-            setUploadQueue((prev) => (prev.active ? { ...prev, stageLabel: pData.stage_label } : prev));
+          if (pData.active) {
+            if (pData.stage_label) {
+              setUploadQueue((prev) => (prev.active ? { ...prev, stageLabel: pData.stage_label } : prev));
+            }
+            if (typeof pData.percent === "number" && pData.percent > 0) {
+              setFileProgress((prev) => (prev >= 100 ? prev : Math.max(prev, Math.min(98, pData.percent))));
+            }
           }
         }
       } catch {
@@ -702,10 +710,13 @@ export default function AdminDashboard({ branding, onOpenChat }) {
     const explicitDest =
       activeFolder !== null
         ? activeFolder
-        : uploadTargetMode !== "__auto__"
-          ? uploadTargetMode
-          : "";
+        : uploadTargetMode === "__root__"
+          ? "__root__"
+          : uploadTargetMode !== "__auto__"
+            ? uploadTargetMode
+            : "";
 
+    const targetLookupFolder = explicitDest === "__root__" ? "" : explicitDest;
     const takenLower = new Set(documents.map((d) => String(d.filename || "").toLowerCase()));
     const conflicts = [];
     for (const f of rawFiles) {
@@ -714,7 +725,7 @@ export default function AdminDashboard({ branding, onOpenChat }) {
         (explicitDest
           ? documents.find(
               (d) =>
-                d.folder === explicitDest &&
+                (d.folder || "") === targetLookupFolder &&
                 String(d.filename || "").toLowerCase() === lowerName
             )
           : null) ||
@@ -725,7 +736,7 @@ export default function AdminDashboard({ branding, onOpenChat }) {
         conflicts.push({
           originalName: f.name,
           renamedPreview,
-          existingFolderLabel: matchedDoc.folder_label || "Kho tri thức",
+          existingFolderLabel: matchedDoc.folder_label || "Kho tri thức (Ngoài cùng)",
         });
       } else {
         takenLower.add(lowerName);
@@ -736,9 +747,12 @@ export default function AdminDashboard({ branding, onOpenChat }) {
       setDuplicateUploadPrompt({
         files: rawFiles,
         conflicts,
-        destLabel: explicitDest
-          ? folders.find((fld) => fld.name === explicitDest)?.full_label || explicitDest
-          : "Tự động phân loại",
+        destLabel:
+          explicitDest === "__root__"
+            ? "Kho tri thức (Lưu ở ngoài cùng)"
+            : explicitDest
+              ? folders.find((fld) => fld.name === explicitDest)?.full_label || explicitDest
+              : "Tự động phân loại",
       });
       return;
     }
@@ -1039,7 +1053,9 @@ export default function AdminDashboard({ branding, onOpenChat }) {
       applyOverviewPayload(data);
       setSelectedFiles(new Set());
       const destLabel =
-        folders.find((f) => f.name === batchMoveTarget)?.label || batchMoveTarget;
+        batchMoveTarget === "__root__"
+          ? "Ngoài thư mục (Gốc)"
+          : folders.find((f) => f.name === batchMoveTarget)?.label || batchMoveTarget;
       setFolderNotice({
         type: "success",
         text: `Đã di chuyển ${(data.moved || []).length} tệp sang "${destLabel}" (${data.updated_chunks ?? 0} chunks cập nhật tức thì).`,
@@ -1857,6 +1873,7 @@ export default function AdminDashboard({ branding, onOpenChat }) {
                       className="rounded-[7px] border border-[#cbd5e1] focus:border-[#00703c] bg-white px-2.5 py-1 text-[0.8rem] font-bold text-[#005a30] outline-none"
                     >
                       <option value="__auto__">✨ Tự động phân loại theo nội dung</option>
+                      <option value="__root__">📂 Không chọn thư mục (Lưu ở ngoài cùng)</option>
                       {folders
                         .filter((f) => f.name)
                         .map((f) => (
@@ -2351,9 +2368,18 @@ export default function AdminDashboard({ branding, onOpenChat }) {
             </div>
           )}
 
-          {/* Documents Section (Shown inside any folder, or at root ONLY when uncategorized root files exist) */}
+          {/* Documents Section (Shown inside any folder, or at root when root-level files folder === "" exist) */}
           {showDocumentsTable && (
             <>
+              {activeFolder === null && (
+                <div className="mt-1 mb-2 flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[0.83rem] font-extrabold text-[#005a30]">
+                    <FolderOpen className="w-4 h-4 text-amber-500" />
+                    <span>Tệp lưu ở ngoài cùng ({visibleDocuments.length})</span>
+                  </span>
+                </div>
+              )}
+
               {selectedFiles.size > 0 && (
                 <div
                   data-testid="batch-action-bar"
@@ -2371,11 +2397,12 @@ export default function AdminDashboard({ branding, onOpenChat }) {
                         onChange={(e) => setBatchMoveTarget(e.target.value)}
                         className="rounded-[6px] border border-[#cbd5e1] bg-white px-2 py-1 text-[0.78rem] font-semibold text-[#1e293b] outline-none max-w-[260px]"
                       >
+                        <option value="__root__">📂 Ngoài thư mục (Lưu ở ngoài cùng)</option>
                         {folders
                           .filter((f) => f.name)
                           .map((f) => (
                             <option key={f.name} value={f.name}>
-                              {f.full_label || f.label}
+                              📁 {f.full_label || f.label}
                             </option>
                           ))}
                       </select>
