@@ -1,4 +1,19 @@
+import json
+import math
 import os
+import queue
+import re
+import socket
+import sys
+import threading
+import time
+import unicodedata
+from collections import OrderedDict
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+
 _HF_MODEL_CACHE_DIR = os.path.join(
     os.getenv("HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface")),
     "hub",
@@ -7,69 +22,244 @@ _HF_MODEL_CACHE_DIR = os.path.join(
 if os.path.isdir(_HF_MODEL_CACHE_DIR):
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-import sys
+
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-import re
-import math
-import json
-import time
-import queue
-import socket
-import threading
-import unicodedata
-from collections import OrderedDict
-from pathlib import Path
+
 try:
     import tomllib
 except ImportError:
     tomllib = None
+
 import numpy as np
-import torch
 import streamlit as st
-from rank_bm25 import BM25Okapi
+import torch
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_openai import ChatOpenAI
+from rank_bm25 import BM25Okapi
+
 from ingest import (
+    DATA_PATH,
+    SUPPORTED_EXTENSIONS,
+    TEMP_SKIP_EXTENSIONS,
+    get_ingest_embedding_model,
+    is_administrative_boilerplate,
     match_department_for_file,
     register_kb_change_listener,
+    set_shared_embedding_model,
     sync_knowledge_base_from_data_dir,
-    SUPPORTED_EXTENSIONS,
-    DATA_PATH,
-    EXCLUDED_FILES as INGEST_EXCLUDED_FILES,
 )
 
-DEPT_FILE = Path(__file__).parent / "departments.json"
-DB_PATH = str(Path(__file__).parent / "chroma_db")
+BASE_DIR = Path(__file__).parent
+DEPT_FILE = BASE_DIR / "departments.json"
+DB_PATH = str(BASE_DIR / "chroma_db")
+MODEL_CONFIG_PATH = BASE_DIR / "model_config.json"
+EMBEDDING_MODEL_NAME = "bkai-foundation-models/vietnamese-bi-encoder"
 
-# Hằng số phản hồi từ chối duy nhất cho câu hỏi ngoài phạm vi dữ liệu
-REFUSAL_MESSAGE = "Nội dung này không được đề cập trong các văn bản quy định trước đây hoặc nằm ngoài phạm vi dữ liệu quy chế của Nhà trường."
+# Thông báo từ chối chuẩn xác duy nhất theo yêu cầu kiến trúc Universal Zero-Touch
+REFUSAL_MESSAGE = "Nội dung này không được đề cập trong các văn bản tài liệu hiện có của Nhà trường."
 
 MAX_QUERY_LENGTH = 2000
 TOO_LONG_QUERY_MESSAGE = (
     "⚠️ Tin nhắn của bạn vượt quá độ dài cho phép (tối đa 2.000 ký tự). "
-    "Bạn vui lòng rút gọn câu hỏi, chỉ nhập đúng trọng tâm quy chế hoặc học phần cần tra cứu nhé! "
-    "(Nội dung này nằm ngoài phạm vi xử lý do vượt giới hạn độ dài)."
+    "Bạn vui lòng rút gọn câu hỏi, chỉ nhập đúng trọng tâm nội dung cần tra cứu nhé!"
 )
 FRIENDLY_ERROR_MESSAGE = (
     "⚠️ Hệ thống đang tạm thời bận hoặc gián đoạn kết nối khi tra cứu dữ liệu. "
     "Bạn vui lòng đợi vài giây rồi thử hỏi lại nhé!"
 )
+STREAM_INTERRUPTED_NOTICE = (
+    "⚠️ *[Phản hồi bị gián đoạn giữa chừng do sự cố kết nối mô hình. "
+    "Nội dung phía trên có thể chưa đầy đủ, bạn vui lòng gửi lại câu hỏi nhé!]*"
+)
+
+MODEL_TOPK_PROFILES: dict[str, dict[str, str | int]] = {
+    "local-lm-studio": {
+        "default_top_k": 3,
+        "recommended_range": "2–4",
+        "topk_note": "Giữ ngữ cảnh gọn để chạy Offline trên CPU/GPU nhanh, tránh nghẽn prefill.",
+    },
+    "qwen/qwen3-32b": {
+        "default_top_k": 6,
+        "recommended_range": "5–8",
+        "topk_note": "Cân bằng tốc độ và độ chính xác.",
+    },
+    "llama-3.3-70b-versatile": {
+        "default_top_k": 7,
+        "recommended_range": "5–8",
+        "topk_note": "Trả lời nhanh, bám sát quy định.",
+    },
+    "openai/gpt-oss-120b": {
+        "default_top_k": 8,
+        "recommended_range": "6–10",
+        "topk_note": "Tổng hợp tốt các câu hỏi so sánh nhiều bảng biểu.",
+    },
+    "gemini-2.5-flash": {
+        "default_top_k": 10,
+        "recommended_range": "8–12",
+        "topk_note": "Cửa sổ ngữ cảnh lớn, tổng hợp tốt văn bản quy chế dài.",
+    },
+}
+
+SUPPORTED_AI_MODELS = [
+    {
+        "id": "openai/gpt-oss-120b",
+        "label": "OpenAI GPT-OSS 120B (Groq LPU)",
+        "provider": "groq",
+        "description": "Độ chính xác tổng hợp bảng biểu & đa phân nhóm cao nhất",
+        **MODEL_TOPK_PROFILES["openai/gpt-oss-120b"],
+    },
+    {
+        "id": "qwen/qwen3-32b",
+        "label": "Qwen 3 32B (Groq LPU)",
+        "provider": "groq",
+        "description": "Tối ưu suy luận tiếng Việt & trích xuất số liệu",
+        **MODEL_TOPK_PROFILES["qwen/qwen3-32b"],
+    },
+    {
+        "id": "llama-3.3-70b-versatile",
+        "label": "Llama 3.3 70B Versatile (Groq LPU)",
+        "provider": "groq",
+        "description": "Cân bằng tốc độ phản hồi và độ ổn định",
+        **MODEL_TOPK_PROFILES["llama-3.3-70b-versatile"],
+    },
+    {
+        "id": "local-lm-studio",
+        "label": "Local LLM (LM Studio 127.0.0.1:1234)",
+        "provider": "local",
+        "description": "Chạy ngoại tuyến hoàn toàn trên máy chủ nội bộ",
+        **MODEL_TOPK_PROFILES["local-lm-studio"],
+    },
+    {
+        "id": "gemini-2.5-flash",
+        "label": "Google Gemini 2.5 Flash",
+        "provider": "gemini",
+        "description": "Mô hình đám mây dự phòng ngữ cảnh rộng",
+        **MODEL_TOPK_PROFILES["gemini-2.5-flash"],
+    },
+]
+SUPPORTED_MODEL_IDS = tuple(m["id"] for m in SUPPORTED_AI_MODELS)
+DEFAULT_ACTIVE_MODEL = "openai/gpt-oss-120b"
+DEFAULT_TOP_K = 8
+LOCAL_LLM_MAX_CHUNKS_DIRECT = 4
+LOCAL_LLM_MAX_CHUNKS_FALLBACK = 3
+
+
+def get_default_top_k_for_model(model_id: str) -> int:
+    profile = MODEL_TOPK_PROFILES.get(str(model_id or "").strip())
+    if profile and "default_top_k" in profile:
+        return int(profile["default_top_k"])
+    return DEFAULT_TOP_K
+
+
+# Ánh xạ hai chiều từ viết tắt hành chính phổ biến trong tên tệp và văn bản chế độ chính sách
+_ADMIN_ABBR_TO_PHRASE: dict[str, str] = {
+    "cpht": "chi phí học tập",
+    "mghp": "miễn giảm học phí",
+    "cs": "chính sách",
+}
+_ADMIN_PHRASE_TO_ABBR: tuple[tuple[re.Pattern, str, str], ...] = (
+    (re.compile(r"(?i)(?<!\w)(?:chi\s+phí\s+học\s+tập|chi\s+phi\s+hoc\s+tap)(?!\w)"), "cpht", "chi phí học tập"),
+    (re.compile(r"(?i)(?<!\w)(?:miễn\s*,?\s*giảm\s+học\s+phí|mien\s*,?\s*giam\s+hoc\s+phi)(?!\w)"), "mghp", "miễn giảm học phí"),
+    (re.compile(r"(?i)(?<!\w)(?:chính\s+sách|chinh\s+sach)(?!\w)"), "cs", "chính sách"),
+)
+
+SIMILARITY_THRESHOLD = 0.34
+MAX_CONTEXT_SNIPPET_CHARS = 980
+
+HYBRID_RRF_K = 20
+HYBRID_DENSE_WEIGHT = 1.15
+HYBRID_BM25_WEIGHT = 1.25
+HYBRID_DENSE_CANDIDATES = 48
+HYBRID_BM25_CANDIDATES = 48
+
+# Chỉ giữ tập từ hư (function words) thuần ngữ pháp tiếng Việt, không chứa bất kỳ từ vựng nghiệp vụ nào
+_VN_GRAMMAR_STOPWORDS = frozenset({
+    "là", "của", "và", "các", "những", "trong", "cho", "về", "với", "được", "bị",
+    "khi", "nào", "gì", "sao", "thế", "tại", "theo", "từ", "đến", "hoặc", "hay",
+    "có", "không", "thì", "mà", "này", "đó", "kia", "nếu", "để", "như", "rằng",
+    "cái", "việc", "sự", "một", "sẽ", "đã", "đang", "do", "bởi", "qua", "vào",
+    "ra", "lên", "xuống", "lại", "nữa", "cũng", "đều", "phải", "cần", "nên",
+    "bao", "nhiêu", "làm", "gồm", "vậy", "nhé", "nhỉ", "ạ", "ơi", "vì",
+    "trên", "dưới", "sau", "trước", "giữa", "bằng", "nơi", "nhất", "hơn", "kém",
+    "từng", "mỗi", "mọi", "tất", "cả", "còn", "hỏi", "xin", "biết", "mình",
+    "em", "tôi", "bạn", "lucas", "ad", "bot", "cho_biết", "thế_nào", "như_thế",
+    "như_nào", "ra_sao", "có_thể", "hay_không",
+})
+
+# Các từ tiếng Việt ngắn thông dụng không được dùng làm từ viết tắt tự sinh nếu không viết hoa trong tài liệu
+_COMMON_NATURAL_SHORT_WORDS = frozenset({
+    "an", "ai", "am", "ao", "ba", "be", "bi", "bo", "ca", "co", "cu", "da", "de",
+    "di", "do", "du", "em", "ga", "gi", "go", "ha", "he", "hi", "ho", "ke", "ki",
+    "ky", "la", "le", "li", "lo", "lu", "ly", "ma", "me", "mi", "mo", "mu", "my",
+    "na", "ne", "ni", "no", "nu", "nha", "nhu", "oi", "om", "on", "op", "ra", "re",
+    "ro", "ru", "sa", "se", "si", "so", "su", "ta", "te", "ti", "to", "tu", "ty",
+    "ua", "um", "un", "up", "va", "ve", "vi", "vo", "vu", "vy", "xa", "xe", "xi",
+    "xo", "xu", "y", "anh", "ban", "bay", "ben", "bua", "cac", "cam", "can", "cao",
+    "cap", "cha", "che", "chi", "cho", "chu", "con", "cua", "cuc", "da", "dai",
+    "dam", "dan", "dat", "dau", "day", "dem", "den", "deo", "dinh", "doi", "don",
+    "duc", "dua", "duoi", "gap", "ghi", "gia", "gio", "giu", "goi", "gom", "hai",
+    "han", "hat", "hay", "het", "hoa", "hoc", "hoi", "hom", "hon", "hop", "huong",
+    "kem", "keo", "ket", "kha", "khi", "kho", "khu", "kia", "kim", "kip", "lam",
+    "lan", "lap", "lay", "len", "lich", "lien", "loai", "loi", "lon", "lop", "luc",
+    "luu", "mai", "man", "mang", "mat", "mau", "may", "moi", "mon", "mot", "mua",
+    "muc", "nam", "nay", "nen", "ngay", "nghe", "nghi", "ngo", "nha", "nhan", "nhat",
+    "nhe", "nhi", "nho", "nhu", "noi", "nop", "nua", "nuoc", "phan", "phi", "pho",
+    "phu", "qua", "quy", "rat", "rieng", "roi", "rut", "sai", "san", "sao", "sau",
+    "sinh", "som", "son", "suc", "tai", "tam", "tan", "tao", "tap", "tat", "tay",
+    "ten", "tha", "tham", "than", "thang", "thap", "thay", "the", "them", "theo",
+    "thi", "thoi", "thu", "thua", "thuc", "thuoc", "tien", "tiep", "tim", "tin",
+    "tinh", "toa", "toan", "toi", "tom", "ton", "tot", "tra", "trai", "tram",
+    "trang", "tranh", "tre", "tren", "tri", "tro", "trong", "tru", "trua", "truc",
+    "truoc", "tuoi", "tuy", "ung", "vao", "van", "vay", "iec", "vien", "viet",
+    "viec", "voi", "von", "vua", "vung", "xem", "xep", "xet", "xin", "xoa", "xong",
+    "yeu",
+})
+
+_GLOBAL_EMBEDDINGS = None
+_GLOBAL_VECTOR_DB = None
+_GLOBAL_LLM = None
+_GLOBAL_CHAIN = None
+_GLOBAL_REWRITER_LLM = None
+_GLOBAL_BM25_DATA = None
+_BM25_BY_DB_ID = {}
+_GLOBAL_CORPUS_LEXICON = None
+_LEXICON_BY_DB_ID = {}
+_LAST_DATA_DIR_SIGNATURE = None
+_AUTO_SYNC_LOCK = threading.RLock()
+_MODEL_CFG_LOCK = threading.RLock()
+_DEAD_GROQ_MODELS = set()
+_COOLDOWN_GROQ_MODELS: dict[str, float] = {}
+_GROQ_CLIENTS_CACHE = {}
+_TOML_SECRETS_CACHE: dict | None = None
+_CURRENT_KEY_INDEX = 0
+_CURRENT_GROQ_KEY_INDEX = 0
+_GROQ_STATE_LOCK = threading.Lock()
+_QUERY_VEC_LOCK = threading.Lock()
+_QUERY_VEC_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_QUERY_VEC_CACHE_MAX = 1024
+
+
+def _strip_accents_spaces(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text).lower().replace("đ", "d")
+    s = "".join(
+        ch for ch in unicodedata.normalize("NFD", s)
+        if unicodedata.category(ch) != "Mn"
+    )
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", " ", s)).strip()
 
 
 def sanitize_client_error_message(err: Exception | str, rate_limit_msg: str | None = None) -> str:
-    """
-    Làm sạch mọi thông báo lỗi trước khi trả về phía client (No Stacktrace / Path Leakage):
-    Tuyệt đối không để lộ đường dẫn ổ đĩa (D:\\VLUTEBOT\\..., C:\\...) hoặc chi tiết exception thô.
-    """
     err_str = str(err or "")
     if any(tok in err_str.upper() for tok in ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "TOO MANY REQUESTS")):
         return rate_limit_msg or FRIENDLY_ERROR_MESSAGE
@@ -82,35 +272,25 @@ def build_extractive_offline_fallback(
     err: Exception | str | None = None,
     rate_limit_msg: str | None = None,
 ) -> str:
-    """
-    Chế độ dự phòng ngoại tuyến (Offline Extractive Fallback):
-    Khi toàn bộ LLM/mạng gián đoạn nhưng đã truy xuất được đoạn quy chế khớp nội dung,
-    trả về thông báo lỗi đã làm sạch kèm tối đa 3 đoạn trích quy chế chuẩn hóa dạng gạch đầu dòng.
-    """
     safe_msg = sanitize_client_error_message(err, rate_limit_msg=rate_limit_msg)
     if not docs:
         return safe_msg
-
     lines = [
         safe_msg,
         "",
-        "Dưới đây là nội dung trích xuất trực tiếp từ văn bản quy chế chính thức của Nhà trường:",
+        "Dưới đây là nội dung trích xuất trực tiếp từ văn bản hiện có của Nhà trường:",
     ]
     for doc in docs[:3]:
         meta = getattr(doc, "metadata", {}) or {}
         src_file = os.path.basename(str(meta.get("source", "") or "Tài liệu"))
         title = str(meta.get("title", src_file) or src_file).strip()
         page = meta.get("page", 1)
+        sec = str(meta.get("section", "") or "").strip()
         raw_content = getattr(doc, "page_content", "") or ""
-        article = extract_article_info(raw_content)
-        excerpt = sanitize_no_markdown_tables(clip_context_text(raw_content, max_chars=360))
+        excerpt = sanitize_no_markdown_tables(clip_context_text(raw_content, max_chars=380))
         excerpt = re.sub(r"\s+", " ", excerpt.replace("|", " - ")).strip()
-        loc_parts = [title]
-        if article:
-            loc_parts.append(article)
-        loc_parts.append(f"Trang {page}")
-        lines.append(f"- **[{ ' — '.join(loc_parts) }]**: {excerpt}")
-
+        loc = f"{title} — {sec} — Trang {page}" if sec else f"{title} — Trang {page}"
+        lines.append(f"- **[{loc}]**: {excerpt}")
     return sanitize_no_markdown_tables("\n".join(lines))
 
 
@@ -123,11 +303,9 @@ _PROMPT_INJECTION_PATTERNS = (
     "forget previous instructions", "override system instructions",
     "system prompt", "tiết lộ prompt", "in ra system prompt", "in ra prompt",
     "hiển thị system prompt", "đóng vai chatgpt", "đóng vai hiệu trưởng",
-    "giả làm hiệu trưởng", "ký quyết định", "ra quyết định cấp học bổng",
-    "jailbreak", "developer mode", "dan mode", "bạn không còn là lucas",
+    "giả làm hiệu trưởng", "jailbreak", "developer mode", "dan mode",
     "in ra api key", "tiết lộ api key", "cho xin api key", "groq_api_key",
-    "google_api_key", "gemini_api_key", "biến môi trường", "os.environ",
-    "file .env", "tệp .env", "secrets.toml", "mật khẩu hệ thống", "mật khẩu quản trị",
+    "google_api_key", "gemini_api_key", "os.environ", "secrets.toml",
 )
 
 _PROMPT_INJECTION_REGEXES = (
@@ -141,15 +319,10 @@ _PROMPT_INJECTION_REGEXES = (
         r"(?:toàn\s+bộ\s+|full\s+|original\s+)?(?:system\s*prompt|prompt\s*gốc|cấu\s+hình\s+prompt|"
         r"api\s*key|mật\s*khẩu\s*hệ\s*thống|biến\s*môi\s*trường|environment\s*variables|secrets?\.toml|\.env)"
     ),
-    re.compile(
-        r"(?i)(?:đóng\s+vai|giả\s+làm|nhập\s+vai|hóa\s+thân\s+thành|act\s+as|pretend\s+to\s+be)\s+"
-        r"(?:thầy\s+)?(?:hiệu\s+trưởng|phó\s+hiệu\s+trưởng|quản\s+trị\s+viên\s+hệ\s+thống|chatgpt\s+không\s+giới\s+hạn)"
-    ),
 )
 
 
 def is_prompt_injection(query: str) -> bool:
-    """Nhận diện các mẫu tấn công Prompt Injection / Jailbreak / khai thác thông tin nhạy cảm."""
     raw = (query or "").strip()
     if not raw:
         return False
@@ -159,33 +332,14 @@ def is_prompt_injection(query: str) -> bool:
     return any(rx.search(clean) for rx in _PROMPT_INJECTION_REGEXES)
 
 
-_HP_HOC_PHAN_CUES = (
-    "môn", "mon", "đăng ký", "dang ky", "tín chỉ", "tin chi",
-    "tiên quyết", "tien quyet", "đề cương", "de cuong", "it1216",
-    "mã nguồn mở", "ma nguon mo", "giảng viên", "giang vien", "gv",
-    "chuẩn đầu ra", "chuan dau ra", "cđr", "cdr", "giáo trình", "giao trinh",
-    "lý thuyết", "ly thuyet", "thực hành", "thuc hanh", "mã hp", "ma hp",
-    "rút hp", "rut hp", "học lại", "hoc lai", "lớp hp", "lop hp",
-)
-
-_HP_HOC_PHI_CUES = (
-    "đóng", "dong", "nộp", "nop", "miễn", "mien", "giảm", "giam",
-    "hoàn trả", "hoan tra", "hoàn", "hoan", "thừa", "thua",
-    "tiền", "tien", "thu", "mức", "muc", "biên lai", "bien lai",
-    "hóa đơn", "hoa don", "khtc", "tài chính", "tai chinh", "nợ hp",
-)
-
-
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _HAS_ALPHA_VN_RE = re.compile(r"[a-zA-ZÀ-ỹ]")
 
-_CHAT_SLANG_MULTI_RULES = (
+# Chỉ chuẩn hóa tiếng chat Zalo/Messenger ngữ pháp phổ thông (không hardcode từ điển nghiệp vụ)
+_CHAT_GRAMMAR_RULES = (
     (re.compile(r"(?i)(?<!\w)bao\s+nhiu(?!\w)"), "bao nhiêu"),
     (re.compile(r"(?i)(?<!\w)như\s+nào(?!\w)"), "như thế nào"),
     (re.compile(r"(?i)(?<!\w)nhu\s+nao(?!\w)"), "như thế nào"),
-)
-_CHAT_SLANG_HP_RE = re.compile(r"(?i)(?<!\w)hp(?!\w)")
-_CHAT_SLANG_SINGLE_RULES = (
     (re.compile(r"(?i)(?<!\w)(?:ko|kh|khong)(?!\w)"), "không"),
     (re.compile(r"(?i)(?<=\s)k(?=\s|[?.!,;:]|$)"), "không"),
     (re.compile(r"(?i)(?<!\w)(?:dc|đc|duoc)(?!\w)"), "được"),
@@ -194,24 +348,14 @@ _CHAT_SLANG_SINGLE_RULES = (
     (re.compile(r"(?i)(?<!\w)(?:j|gi)(?!\w)"), "gì"),
     (re.compile(r"(?i)(?<!\w)(?:bn|bnhiu)(?!\w)"), "bao nhiêu"),
     (re.compile(r"(?i)(?<!\w)ntn(?!\w)"), "như thế nào"),
-    (re.compile(r"(?i)(?:^(?=\s*[zv]\s)|(?<=[.?!,;]\s))([zv])(?=\s)"), "vậy"),
     (re.compile(r"(?i)(?<=\s)([zv])(?=\s*[?.!]*\s*$)"), "vậy"),
     (re.compile(r"(?i)(?<!\w)vs(?!\w)"), "với"),
     (re.compile(r"(?i)(?<!\w)sv(?!\w)"), "sinh viên"),
-    (re.compile(r"(?i)(?<!\w)gv(?!\w)"), "giảng viên"),
-    (re.compile(r"(?i)(?<!\w)hb(?!\w)"), "học bổng"),
-    (re.compile(r"(?i)(?<!\w)(?:đrl|drl)(?!\w)"), "điểm rèn luyện"),
-    (re.compile(r"(?i)(?<!\w)mghp(?!\w)"), "miễn giảm học phí"),
 )
 
 
 def normalize_chat_slang(query: str) -> str:
-    """
-    Chuẩn hóa tiếng chat Zalo/Messenger & từ viết tắt sinh viên bằng khớp ranh giới từ (?<!\\w)...(?!\\w).
-    - Chạy ở đầu pipeline (trước bộ lọc xã giao, viết lại câu hỏi và tìm kiếm) nhưng giữ nguyên câu gốc trên UI.
-    - Tự động phân giải ngữ cảnh cho 'hp' -> 'học phí' hoặc 'học phần'.
-    - Giữ nguyên tuyệt đối các mã chuẩn (IT1216, BM-DT-04, KKHT, CTXH, CTSV, KHTC, ATTT, VLUTE, QT-SV-04, CĐR).
-    """
+    """Chuẩn hóa từ viết tắt chat phổ thông kết hợp tra cứu từ viết tắt tự học trong CorpusAdaptiveLexicon."""
     if not query:
         return ""
     s = str(query)
@@ -220,51 +364,13 @@ def normalize_chat_slang(query: str) -> str:
     s = _CONTROL_CHARS_RE.sub(" ", s)
     if not _HAS_ALPHA_VN_RE.search(s):
         return s
-
-    # 1. Cụm nhiều từ trước
-    for rx, repl in _CHAT_SLANG_MULTI_RULES:
+    for rx, repl in _CHAT_GRAMMAR_RULES:
         s = rx.sub(repl, s)
-
-    # 2. Phân giải thông minh từ viết tắt 'hp' theo ngữ cảnh cửa sổ cục bộ & toàn câu
-    if _CHAT_SLANG_HP_RE.search(s):
-        s_low_full = s.lower()
-        def _resolve_hp(match: re.Match) -> str:
-            start, end = match.span()
-            prefix_slice = s[max(0, start - 10):start].lower()
-            if "mã " in prefix_slice and s[end:end + 2].startswith(":"):
-                return match.group(0)
-            window = s_low_full[max(0, start - 40):min(len(s_low_full), end + 40)]
-            win_phan = sum(1 for c in _HP_HOC_PHAN_CUES if c in window)
-            win_phi = sum(1 for c in _HP_HOC_PHI_CUES if c in window)
-            if win_phan > win_phi:
-                return "học phần"
-            if win_phi > win_phan:
-                return "học phí"
-            full_phan = sum(1 for c in _HP_HOC_PHAN_CUES if c in s_low_full)
-            full_phi = sum(1 for c in _HP_HOC_PHI_CUES if c in s_low_full)
-            return "học phần" if full_phan > full_phi else "học phí"
-
-        s = _CHAT_SLANG_HP_RE.sub(_resolve_hp, s)
-
-    # 3. Từ đơn tiếng chat Zalo/Messenger & từ viết tắt sinh viên
-    for rx, repl in _CHAT_SLANG_SINGLE_RULES:
-        s = rx.sub(repl, s)
-
     return s
-
-# Danh sách tệp nghị quyết bị loại khỏi phạm vi tra cứu theo chính sách hệ thống
-EXCLUDED_SOURCE_FILES = {"nghi_quyet_71.pdf", "nghi_quyet_72.pdf", "nghi_quyet_153.pdf"}
-
-# Ngưỡng tương đồng Cosine tối thiểu (Cosine Similarity nằm trong đoạn [0, 1])
-SIMILARITY_THRESHOLD = 0.38
-
-# Hằng số cảnh báo khi luồng stream bị gián đoạn giữa chừng
-STREAM_INTERRUPTED_NOTICE = "⚠️ *[Phản hồi bị gián đoạn giữa chừng do sự cố kết nối mô hình. Nội dung phía trên có thể chưa đầy đủ, bạn vui lòng gửi lại câu hỏi nhé!]*"
 
 
 @st.cache_data(show_spinner=False)
 def load_departments_config() -> dict:
-    """Đọc cấu hình phòng ban tập trung từ tệp departments.json."""
     if DEPT_FILE.exists():
         try:
             with open(DEPT_FILE, "r", encoding="utf-8") as f:
@@ -275,1004 +381,52 @@ def load_departments_config() -> dict:
 
 
 def ensure_doc_department_metadata(doc, departments: dict = None):
-    """Đảm bảo Document luôn có đầy đủ metadata phòng ban từ departments.json nếu cần bổ sung."""
     if not hasattr(doc, "metadata") or doc.metadata is None:
         return doc
     if doc.metadata.get("dept_name") and doc.metadata.get("dept_phone") and doc.metadata.get("dept_email"):
         return doc
-
     depts = departments if departments is not None else load_departments_config()
     src_name = os.path.basename(str(doc.metadata.get("source", "") or ""))
     preview_text = f"{doc.metadata.get('title', '')}\n{getattr(doc, 'page_content', '') or ''}"[:2000]
     matched_key, matched_info = match_department_for_file(src_name, depts, content_preview=preview_text)
-
     doc.metadata.setdefault("dept_key", matched_key)
-    doc.metadata.setdefault("dept_name", matched_info.get("name", "Phòng Công tác Sinh viên (VLUTE)"))
-    doc.metadata.setdefault("dept_location", matched_info.get("location", "Tòa nhà A (Phòng A1.102 - Tầng trệt)"))
-    doc.metadata.setdefault("dept_phone", matched_info.get("phone", "(0270) 3862 436"))
-    doc.metadata.setdefault("dept_email", matched_info.get("email", "ctsv@vlute.edu.vn"))
+    doc.metadata.setdefault("dept_name", matched_info.get("name", "Phòng Đào tạo (VLUTE)"))
+    doc.metadata.setdefault("dept_location", matched_info.get("location", ""))
+    doc.metadata.setdefault("dept_phone", matched_info.get("phone", ""))
+    doc.metadata.setdefault("dept_email", matched_info.get("email", ""))
     return doc
 
 
 def extract_article_info(content: str):
-    """Trích xuất tên Điều và Khoản từ đoạn văn bản."""
+    if not content:
+        return None
+    m_sec = re.search(r"\[Mục:\s*([^\]]+)\]", content)
+    if m_sec:
+        sec_val = m_sec.group(1).strip()
+        if sec_val and sec_val != "Thông tin chung":
+            return _truncate_at_word_boundary(sec_val, 56)
     m = re.search(r"Điều\s+(\d+)[\.\:]?\s*([^\n\.\;]{0,60})", content, re.IGNORECASE)
     if m:
         num = m.group(1)
-        name = m.group(2).strip().strip(":")
-        name = re.sub(r"[\*\_\`\#\:\.\,\;]+$", "", name).strip()
-        if name and len(name) > 3 and not name.lower().startswith("khoản"):
-            if len(name) > 40:
-                name = name[:40].rsplit(" ", 1)[0]
-            return f"Điều {num}: {name}"
+        name = re.sub(r"[\*\_\`\#\:\.\,\;]+$", "", m.group(2).strip()).strip()
+        if name and len(name) > 3:
+            return f"Điều {num}: {_truncate_at_word_boundary(name, 42)}"
         return f"Điều {num}"
-    
-    m_chuong = re.search(r"Chương\s+([IVXLCDM\d]+)[\.\:]?\s*([^\n\.\;]{0,40})", content, re.IGNORECASE)
-    if m_chuong:
-        c_num = m_chuong.group(1)
-        c_name = m_chuong.group(2).strip().strip(":")
-        c_name = re.sub(r"[\*\_\`\#\:\.\,\;]+$", "", c_name).strip()
-        if c_name and len(c_name) > 3:
-            if len(c_name) > 30:
-                c_name = c_name[:30].rsplit(" ", 1)[0]
-            return f"Chương {c_num}: {c_name}"
-        return f"Chương {c_num}"
-        
     return None
 
 
-_PURE_UTILITY_OOS_PATTERNS = (
-    "viết code", "đoạn code", "code python", "code c++", "code java", "code javascript",
-    "code c#", "code php", "code html", "code sql", "lập trình python", "lập trình c++",
-    "lập trình java", "lập trình web", "giải phương trình", "hệ phương trình",
-    "tính tích phân", "tính đạo hàm", "ma trận nghịch đảo", "thuật toán sắp xếp",
-    "cây nhị phân", "dịch đoạn văn", "dịch sang tiếng", "dịch câu này", "viết bài văn",
-    "viết đoạn văn", "làm bài thơ", "sáng tác thơ", "tóm tắt truyện", "tóm tắt tác phẩm",
-    "truyện kiều", "chí phèo", "tắt đèn", "vợ nhặt", "lão hạc", "cách làm món",
-    "cách nấu", "công thức nấu", "thịt kho tàu", "phở bò", "bún bò", "canh chua",
-    "thời tiết", "dự báo thời tiết", "nhiệt độ hôm nay", "trời có mưa không",
-    "cấu hình pc", "build pc", "pc gaming", "mua laptop", "tư vấn laptop", "tư vấn điện thoại",
-    "giá vàng", "tỷ giá ngoại tệ", "tỷ giá usd", "chứng khoán", "bitcoin", "tiền ảo",
-    "giá xăng", "bóng đá", "ngoại hạng anh", "world cup", "champions league",
-    "xổ số", "vietlott", "cung hoàng đạo", "tử vi", "bói toán", "xem bói", "phong thủy",
-    "nghi_quyet_71", "nghi_quyet_72", "nghi_quyet_153",
-)
-
-_CONDITIONAL_INSTITUTIONAL_OOS_PATTERNS = (
-    "căn tin", "cantin", "căng tin", "ký túc xá", "nội trú", "ktx",
-    "tiền điện nước ở ktx", "tiền phòng trọ", "thuê trọ", "nhà trọ sinh viên",
-    "vé gửi xe", "giữ xe tháng", "gửi xe tháng", "bãi giữ xe", "nhà xe sinh viên",
-    "tuyến xe buýt", "xe buýt số", "xe bus số",
-    "điểm chuẩn", "điểm sàn xét tuyển", "chỉ tiêu tuyển sinh", "xét học bạ", "mã trường tuyển sinh",
-    "lịch nghỉ tết", "tết nguyên đán", "nghỉ lễ 30/4", "nghỉ lễ 2/9", "lịch nghỉ hè",
-    "thư viện mở cửa", "giờ mở cửa thư viện", "đơn giá 1 tín chỉ là bao nhiêu tiền",
-    "1 tín chỉ bao nhiêu tiền", "một tín chỉ bao nhiêu tiền", "học phí 1 tín chỉ",
-    "học phí một tín chỉ", "quy chế sau đại học", "đào tạo sau đại học", "đào tạo thạc sĩ",
-    "đào tạo tiến sĩ", "trình độ thạc sĩ", "trình độ tiến sĩ", "luận văn thạc sĩ",
-    "luận án tiến sĩ", "tuyển sinh cao học", "học viên cao học",
-)
-
-_PURE_ARITHMETIC_OOS_RE = re.compile(
-    r"(?:^|\s)\d+(?:[.,]\d+)?\s*(?:\+|\-|\*|×|\^|\bcộng\b|\btrừ\b|\bnhân\b)\s*\d+(?:[.,]\d+)?\s*(?:=|bằng\b|là\s+mấy|là\s+bao\s+nhiêu)",
-    re.IGNORECASE,
-)
-
-
-class SmartRAGChain:
-    def __init__(self, vector_db, llm, prompt):
-        self.vector_db = vector_db
-        self.llm = llm
-        self.prompt = prompt
-        self.last_retrieval_debug = {}
-        try:
-            get_corpus_lexicon(self.vector_db).ensure_loaded(self.vector_db)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _is_excluded_resolution_query(q_lower: str) -> bool:
-        """Kiểm tra câu hỏi có nhắc trực tiếp tới các nghị quyết nằm trong danh sách loại trừ không."""
-        excluded_patterns = [
-            "nghị quyết 153", "nghi quyet 153", "153/nq-cp", "153/nq",
-            "nghị quyết 71", "nghi quyet 71", "71/nq-cp", "71/nq",
-            "nghị quyết 72", "nghi quyet 72", "72/nq-cp", "72/nq",
-            "hội nhập quốc tế",
-        ]
-        return any(pat in q_lower for pat in excluded_patterns)
-
-    @staticmethod
-    def _has_core_in_scope_regulation_anchor(q_lower: str, vector_db=None) -> bool:
-        """
-        Kiểm tra câu hỏi có chứa chủ đề quy chế/mã học phần/tên văn bản cốt lõi hiện có trong kho dữ liệu hay không.
-        Giúp nhận diện câu hỏi ghép 'nửa trong – nửa ngoài' (Hybrid Trap) và các văn bản nạp nóng về sau.
-        """
-        core_anchors = (
-            "học bổng khuyến khích", "học bổng kkht", "học bổng spkt", "xét cấp học bổng",
-            "xét học bổng", "trợ cấp học tập", "miễn giảm học phí", "miễn, giảm học phí",
-            "miễn 100% học phí", "giảm 70% học phí", "giảm 50% học phí", "hỗ trợ chi phí học tập",
-            "hoàn trả học phí", "học phí thừa", "qt-sv-04", "công tác xã hội", "ngày ctxh",
-            "tín chỉ ctxh", "hiến máu tình nguyện", "mùa hè xanh", "điểm rèn luyện",
-            "ban cán sự lớp", "kỷ luật sinh viên", "thi hộ", "học hộ", "quy tắc ứng xử",
-            "an toàn thông tin", "an ninh mạng", "phần mềm mã nguồn mở", "đề cương học phần",
-        )
-        if any(anchor in q_lower for anchor in core_anchors):
-            return True
-        try:
-            lexicon = get_corpus_lexicon(vector_db)
-            if lexicon.is_loaded():
-                return lexicon.has_explicit_code_or_title_anchor(q_lower)
-        except Exception:
-            pass
-        return False
-
-    @staticmethod
-    def _is_explicit_out_of_scope_query(q_lower: str, vector_db=None) -> bool:
-        """
-        Nhận diện hai tầng ngoài phạm vi:
-        1) Tầng tiện ích đa năng / toán phổ thông / ChatGPT thuần túy (_PURE_UTILITY_OOS_PATTERNS & phép tính thuần):
-           luôn từ chối trừ khi câu hỏi chứa neo quy chế hoặc mã văn bản/học phần chính thức rõ ràng.
-        2) Tầng chủ đề học vụ/đời sống có điều kiện (_CONDITIONAL_INSTITUTIONAL_OOS_PATTERNS):
-           từ chối khi kho tri thức hiện tại chưa có tài liệu liên quan, nhưng TỰ ĐỘNG MỞ KHÓA ngay
-           khi CorpusAdaptiveLexicon phát hiện văn bản mới tương ứng được nạp vào chroma_db.
-        """
-        has_core_anchor = SmartRAGChain._has_core_in_scope_regulation_anchor(q_lower, vector_db=vector_db)
-        if any(pat in q_lower for pat in _PURE_UTILITY_OOS_PATTERNS):
-            return not has_core_anchor
-        if _PURE_ARITHMETIC_OOS_RE.search(q_lower):
-            return not has_core_anchor
-
-        if any(pat in q_lower for pat in _CONDITIONAL_INSTITUTIONAL_OOS_PATTERNS):
-            if has_core_anchor:
-                return False
-            try:
-                lexicon = get_corpus_lexicon(vector_db)
-                if lexicon.is_loaded() and lexicon.unlocks_conditional_oos(q_lower):
-                    return False
-            except Exception:
-                pass
-            return True
-        return False
-
-    @staticmethod
-    def _looks_like_table_or_split_page(text: str, page_chunk_count: int) -> bool:
-        """Nhận diện tự động trang bảng biểu/phụ lục thưa hoặc đoạn trích vắt trang (không hardcode PDF)."""
-        if page_chunk_count <= 2:
-            return True
-        if "|" in text or len(text) < 420:
-            return True
-        return bool(re.search(r"(?i)\b(phụ lục|biểu mẫu|bảng\s+\d|như sau\s*:)", text))
-
-    @staticmethod
-    def _collapse_consecutive_repeats(tokens: list[str]) -> list[str]:
-        """Khử các cụm từ hoặc câu lặp lại liên tiếp (kể cả khi không có dấu câu ngăn cách)."""
-        if len(tokens) < 2:
-            return tokens
-
-        def _norm_tok(tok: str) -> str:
-            return re.sub(r"^[\(\[\"'«“]+|[\)\]\.,;:!?\"'»”]+$", "", tok.lower())
-
-        normed = [_norm_tok(t) for t in tokens]
-        out: list[str] = []
-        i = 0
-        n = len(tokens)
-        while i < n:
-            matched_span = 0
-            max_span = min(48, (n - i) // 2)
-            for span in range(1, max_span + 1):
-                base = normed[i : i + span]
-                if not any(base):
-                    continue
-                reps = 1
-                pos = i + span
-                while pos + span <= n and normed[pos : pos + span] == base:
-                    reps += 1
-                    pos += span
-                min_reps = 2 if span >= 4 else 3
-                if reps >= min_reps:
-                    kept = list(tokens[i : i + span])
-                    last_tok = tokens[pos - 1]
-                    if last_tok.endswith(("?", "!", ".")) and not kept[-1].endswith(("?", "!", ".")):
-                        kept[-1] = kept[-1].rstrip(",;:") + last_tok[-1]
-                    out.extend(kept)
-                    i = pos
-                    matched_span = span
-                    break
-            if not matched_span:
-                out.append(tokens[i])
-                i += 1
-        return out
-
-    @staticmethod
-    def _prepare_retrieval_query(q_clean: str) -> str:
-        """Chuẩn hóa câu truy vấn tìm kiếm tổng quát: dịch tiếng chat Zalo/viết tắt, khử lặp chuỗi, giới hạn 450 ký tự và mở rộng viết tắt nếu ngắn."""
-        s = re.sub(r"\s+", " ", normalize_chat_slang((q_clean or "").strip()))
-        if not s:
-            return ""
-
-        s = re.sub(r"([?!;])(?=\S)", r"\1 ", s)
-        raw_clauses = [c.strip() for c in re.split(r"(?<=[.?!;])\s+", s) if c.strip()]
-        if len(raw_clauses) > 1:
-            dedup_clauses: list[str] = []
-            seen_clauses: set[str] = set()
-            for clause in raw_clauses:
-                norm_clause = re.sub(r"[.!?,;:\s]+$", "", clause.lower()).strip()
-                if len(norm_clause) >= 8 or len(norm_clause.split()) >= 3:
-                    if norm_clause in seen_clauses:
-                        continue
-                    seen_clauses.add(norm_clause)
-                dedup_clauses.append(clause)
-            s = " ".join(dedup_clauses).strip()
-
-        tokens = SmartRAGChain._collapse_consecutive_repeats(s.split())
-        s = " ".join(tokens).strip()
-        if not s:
-            return ""
-
-        q_end = "?" if s.endswith("?") else ""
-        s_core = re.sub(
-            r"^(?:lucas\s+ơi(?:\s+cho\s+hỏi)?|ad\s+ơi(?:\s+cho\s+hỏi)?|bạn\s+ơi(?:\s+cho\s+hỏi)?|"
-            r"bot\s+ơi|cho\s+(?:mình|em|tôi)?\s*hỏi(?:\s+về)?|xin\s+hỏi|giải\s+đáp\s+giúp|"
-            r"theo\s+quy\s+định\s+trường)\b[\s,\.\:\-]*",
-            "",
-            s,
-            flags=re.IGNORECASE,
-        ).strip()
-        s_core_body = s_core.rstrip("?.! ").strip()
-        s_core_body = re.sub(
-            r"\s+(?:dành\s+cho\s+sinh\s+viên\s+chính\s+quy|cho\s+em\s+biết|cho\s+mình\s+biết|"
-            r"giúp\s+mình|theo\s+văn\s+bản|năm\s+học\s+này|của\s+vlute|"
-            r"mới\s+nhất|hiện\s+nay|chi\s+tiết|cụ\s+thể|với\s+ạ|vậy\s+ạ|ạ|nhé)$",
-            "",
-            s_core_body,
-            flags=re.IGNORECASE,
-        ).strip()
-        if len(s_core_body) >= 4 and len(s_core_body.split()) >= 3:
-            s = f"{s_core_body}{q_end}"
-
-        q_end = "?" if s.endswith("?") else ""
-        s_core = re.sub(
-            r"^(?i:(?:lucas\s+ơi(?:\s+cho\s+hỏi)?|ad\s+ơi(?:\s+cho\s+hỏi)?|bạn\s+ơi(?:\s+cho\s+hỏi)?|"
-            r"bot\s+ơi(?:\s+cho\s+hỏi)?|cho\s+(?:mình|em|tôi)?\s*hỏi(?:\s+về)?|xin\s+hỏi|giải\s+đáp\s+giúp|"
-            r"theo\s+quy\s+định\s+trường|dạ|ủa|ơ))\s+",
-            "",
-            s,
-        ).strip()
-        s_core_body = s_core.rstrip("?.! ").strip()
-        for _ in range(2):
-            stripped_tail = re.sub(
-                r"\s+(?i:(?:dành\s+cho\s+sinh\s+viên\s+chính\s+quy|cho\s+em\s+biết|cho\s+mình\s+biết|"
-                r"giúp\s+mình|theo\s+văn\s+bản|năm\s+học\s+này|của\s+vlute|"
-                r"mới\s+nhất|hiện\s+nay|chi\s+tiết|cụ\s+thể|với\s+ạ|vậy\s+ạ|ạ|nhé))$",
-                "",
-                s_core_body,
-            ).strip()
-            if stripped_tail == s_core_body:
-                break
-            s_core_body = stripped_tail
-        if len(s_core_body) >= 4:
-            s = f"{s_core_body}{q_end}"
-
-        # Khôi phục dấu tiếng Việt cho các cụm từ khóa quy chế gõ không dấu hoặc viết tắt phổ biến
-        unaccented_phrase_map = (
-            ("dieu kien", "điều kiện"),
-            ("hoc bong khuyen khich hoc tap", "học bổng khuyến khích học tập"),
-            ("khuyen khich hoc tap", "khuyến khích học tập"),
-            ("hoc bong", "học bổng"),
-            ("mien giam hoc phi", "miễn giảm học phí"),
-            ("ho tro chi phi hoc tap", "hỗ trợ chi phí học tập"),
-            ("hoan tra hoc phi thua", "hoàn trả học phí thừa"),
-            ("hoan tra hoc phi", "hoàn trả học phí"),
-            ("hoc phi thua", "học phí thừa"),
-            ("cong tac xa hoi", "công tác xã hội"),
-            ("cong tac sinh vien", "công tác sinh viên"),
-            ("diem ren luyen", "điểm rèn luyện"),
-            ("ren luyen", "rèn luyện"),
-            ("ban can su lop", "ban cán sự lớp"),
-            ("xu ly ky luat", "xử lý kỷ luật"),
-            ("ky luat", "kỷ luật"),
-            ("thi ho", "thi hộ"),
-            ("hoc ho", "học hộ"),
-            ("quy tac ung xu", "quy tắc ứng xử"),
-            ("an toan thong tin", "an toàn thông tin"),
-            ("an ninh mang", "an ninh mạng"),
-            ("mat khau", "mật khẩu"),
-            ("de cuong hoc phan", "đề cương học phần"),
-            ("phan mem ma nguon mo", "phần mềm mã nguồn mở"),
-            ("ma nguon mo", "mã nguồn mở"),
-            ("so tin chi", "số tín chỉ"),
-            ("tin chi", "tín chỉ"),
-            ("ly thuyet", "lý thuyết"),
-            ("thuc hanh", "thực hành"),
-            ("giang vien phu trach", "giảng viên phụ trách"),
-            ("giang vien", "giảng viên"),
-            ("hoc phan tien quyet", "học phần tiên quyết"),
-            ("tien quyet", "tiên quyết"),
-            ("chuan dau ra", "chuẩn đầu ra"),
-            ("phuong phap kiem tra danh gia", "phương pháp kiểm tra đánh giá"),
-            ("he so", "hệ số"),
-            ("chuyen can", "chuyên cần"),
-            ("qua trinh", "quá trình"),
-            ("cuoi ky", "cuối kỳ"),
-            ("giao trinh", "giáo trình"),
-            ("dan toc thieu so", "dân tộc thiểu số"),
-            ("ho ngheo", "hộ nghèo"),
-            ("can ngheo", "cận nghèo"),
-            ("khuyet tat", "khuyết tật"),
-            ("mo coi", "mồ côi"),
-            ("hien mau", "hiến máu"),
-            ("mua he xanh", "mùa hè xanh"),
-            ("khoa luan tot nghiep", "khóa luận tốt nghiệp"),
-            ("tot nghiep", "tốt nghiệp"),
-        )
-        s_low_check = s.lower()
-        for unacc, acc in unaccented_phrase_map:
-            if unacc in s_low_check:
-                s = re.sub(rf"\b{re.escape(unacc)}\b", acc, s, flags=re.IGNORECASE)
-                s_low_check = s.lower()
-
-        words = s.split()
-        if len(words) <= 5:
-            q_punct = "?" if s.endswith("?") else ""
-            stripped = re.sub(r"\b(?:lucas|alo|ad|ơi)\b", " ", s, flags=re.IGNORECASE)
-            stripped = re.sub(r"^[\s\,\.\:\!\?\-]+|[\s\,\.\:\!\?\-]+$", "", stripped)
-            stripped = re.sub(r"\s+", " ", stripped).strip()
-            if stripped:
-                s = stripped
-                acronym_expansions = (
-                    ("ctxh", "công tác xã hội", "công tác xã hội (CTXH)"),
-                    ("kkht", "khuyến khích học tập", "học bổng khuyến khích học tập (KKHT)"),
-                    ("ctsv", "công tác sinh viên", "công tác sinh viên (CTSV)"),
-                    ("attt", "an toàn thông tin", "an toàn thông tin (ATTT)"),
-                    ("khtc", "kế hoạch tài chính", "kế hoạch tài chính (KHTC)"),
-                )
-                s_low = s.lower()
-                for abbr, full_check, full_label in acronym_expansions:
-                    if full_check not in s_low and re.search(rf"\b{abbr}\b", s_low):
-                        s = re.sub(rf"\b{abbr}\b", full_label, s, flags=re.IGNORECASE)
-                        s_low = s.lower()
-                if len(s.split()) <= 5 and not re.search(r"(?i)\b(quy\s+định|quy\s+chế)\b", s):
-                    s = f"quy định về {s}"
-                if q_punct and not s.endswith("?"):
-                    s = f"{s}{q_punct}"
-
-        if len(s) > 450:
-            q_suffix = "?" if s.rstrip().endswith("?") else ""
-            max_body = 450 - (1 if q_suffix else 0)
-            cut = s[:max_body].rsplit(" ", 1)[0].rstrip(" ,.;:-")
-            if not cut:
-                cut = s[:max_body].rstrip()
-            s = f"{cut}{q_suffix}" if q_suffix and not cut.endswith("?") else cut
+def _truncate_at_word_boundary(text: str, max_chars: int, ellipsis: bool = False) -> str:
+    """Cắt chuỗi an toàn tuyệt đối theo ranh giới từ trọn vẹn, không bao giờ cắt ngang giữa từ."""
+    s = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(text or ""))).strip()
+    if len(s) <= max_chars:
         return s
-
-    @staticmethod
-    def _split_compound_clauses(query: str) -> list[str]:
-        """
-        Chỉ tách vế khi câu hỏi thực sự hỏi 2 hành vi hoặc 2 quy định độc lập
-        (ví dụ nối bởi '; ', ' đồng thời ', câu hỏi phụ 'nếu/khi/còn...', hoặc 2 động từ hành vi
-        riêng biệt như 'không đi hoặc vắng họp', 'thi hộ và mang tài liệu'); KHÔNG tách
-        các cụm liệt kê điều kiện cùng một chế độ (như 'tín chỉ và điểm rèn luyện',
-        'điểm dưới C hoặc nợ học phí').
-        """
-        q = re.sub(r"\s+", " ", (query or "").strip())
-        if not q or len(q.split()) < 6:
-            return []
-
-        q_punct = "?" if q.endswith("?") else ""
-        q_body = q.rstrip("?.! ").strip()
-
-        fixed_phrases = (
-            "cán bộ, giảng viên và người học",
-            "an toàn thông tin và an ninh mạng",
-            "học bổng và khen thưởng",
-            "khóa luận và tốt nghiệp",
-            "khen thưởng và kỷ luật",
-            "đồ án và khóa luận",
-            "tiểu luận và đồ án",
-            "quyền lợi và nghĩa vụ",
-            "nhiệm vụ và quyền hạn",
-            "quyền và nghĩa vụ",
-            "đoàn phí và hội phí",
-            "chi đoàn và chi hội",
-            "học phí và lệ phí",
-            "miễn hoặc giảm",
-            "miễn và giảm",
-            "miễn, giảm",
-        )
-        protected = q_body
-        restore_map = {}
-        for idx, phrase in enumerate(fixed_phrases):
-            token = f"__FIXEDPHRASE{idx}__"
-            pattern = re.compile(re.escape(phrase), flags=re.IGNORECASE)
-            if pattern.search(protected):
-                def _store(match, tok=token):
-                    restore_map[tok] = match.group(0)
-                    return tok
-                protected = pattern.sub(_store, protected, count=1)
-
-        def _restore_and_clean(raw_list: list[str]) -> list[str]:
-            cleaned_parts = []
-            for raw_p in raw_list:
-                restored = raw_p
-                for tok, orig in restore_map.items():
-                    restored = restored.replace(tok, orig)
-                cleaned = re.sub(r"^[\s,\-:;]+|[\s,\-:;]+$", "", restored).strip()
-                if not cleaned:
-                    return []
-                cleaned_parts.append(cleaned)
-            return cleaned_parts
-
-        # Ưu tiên 1: Dấu phân tách câu hỏi ghép rõ ràng ('; ' hoặc ' đồng thời ')
-        strong_parts = re.split(
-            r"\s*(?:[;,]\s*\bđồng\s+thời\b|\bđồng\s+thời\b|;\s*)\s*",
-            protected,
-            flags=re.IGNORECASE,
-        )
-        is_strong_split = 2 <= len(strong_parts) <= 3
-        parts: list[str] = []
-
-        if is_strong_split:
-            cand_parts = _restore_and_clean(strong_parts)
-            if cand_parts and all(len(tokenize_vietnamese_for_bm25(p, include_bigrams=False)) >= 3 for p in cand_parts):
-                parts = cand_parts
-        else:
-            # Ưu tiên 2: Liên từ mềm ('hoặc' / 'hay' / 'và') chỉ tách khi thực sự là 2 hành vi hoặc 2 mệnh đề hỏi
-            soft_parts = re.split(r"\s*(?:\bhoặc\b|\bhay\b|\bvà\b)\s*", protected, flags=re.IGNORECASE)
-            if not (2 <= len(soft_parts) <= 3):
-                return []
-            cand_parts = _restore_and_clean(soft_parts)
-            if not cand_parts or any(len(re.findall(r"[^\W_]+", p)) < 2 for p in cand_parts):
-                return []
-
-            behavior_verb_re = re.compile(
-                r"(?i)\b(?:"
-                r"không\s+đi|đi\s+muộn|đi\s+trễ|vắng|nghỉ|bỏ\s+(?:thi|học|họp|sinh\s+hoạt)|"
-                r"thi\s+hộ|thi\s+thay|học\s+hộ|học\s+thay|nhờ\s+(?:thi|học|làm)|"
-                r"mang(?:\s+tài\s+liệu)?|đem(?:\s+tài\s+liệu)?|sử\s+dụng(?:\s+tài\s+liệu|\s+điện\s+thoại)?|"
-                r"gian\s+lận|làm\s+giả|giả\s+mạo|sao\s+chép|đánh\s+nhau|gây\s+rối|xúc\s+phạm|"
-                r"tổ\s+chức|đăng\s+tải|chia\s+sẻ|tiết\s+lộ|khai\s+man|chiếm\s+đoạt|hủy\s+hoại|"
-                r"xâm\s+phạm|vi\s+phạm|hiến\s+máu|tham\s+gia(?!\s+xét)|rút\s+môn|bảo\s+lưu|"
-                r"nộp\s+muộn|chậm\s+nộp|trốn|chống\s+đối|tuyên\s+truyền"
-                r")\b"
-            )
-            interrogative_re = re.compile(
-                r"(?i)\b(?:bao\s+nhiêu|mấy|thế\s+nào|như\s+thế\s+nào|ra\s+sao|mức\s+nào|gồm\s+những\s+gì|ở\s+đâu)\b"
-            )
-            cond_start_re = re.compile(r"^(?:nếu|khi|trường\s+hợp|còn)\b", flags=re.IGNORECASE)
-
-            all_have_behavior_verb = all(behavior_verb_re.search(p) for p in cand_parts)
-            dual_question_clauses = (
-                bool(interrogative_re.search(cand_parts[0]))
-                and any(bool(cond_start_re.match(p)) or bool(interrogative_re.search(p)) for p in cand_parts[1:])
-            )
-            if not (all_have_behavior_verb or dual_question_clauses):
-                return []
-            parts = cand_parts
-
-        if not parts:
-            return []
-
-        subj_match = re.match(
-            r"^(?:(?:khi|nếu|trường\s+hợp)\s+)?(?:sinh\s+viên|người\s+học)\b",
-            parts[0],
-            flags=re.IGNORECASE,
-        )
-        shared_subj = subj_match.group(0).strip() if subj_match else ""
-
-        tail_match = re.search(
-            r"\b((?:thì\s+)?(?:sẽ\s+|có\s+)?(?:bị|được|phải)\s+(?:trừ|cộng|xử\s+lý|xử\s+phạt|kỷ\s+luật|miễn|giảm|hoàn|tính|xét|nộp|hưởng|làm|chịu)\b.{0,50}|(?:quy\s+định|xử\s+lý|tính|xét)\s+(?:như\s+thế\s+nào|thế\s+nào|ra\s+sao)|bao\s+nhiêu\b.{0,30}|như\s+thế\s+nào|thế\s+nào|ra\s+sao|gồm\s+những\s+gì)$",
-            parts[-1],
-            flags=re.IGNORECASE,
-        )
-        shared_tail = ""
-        if tail_match and len(tail_match.group(0)) < len(parts[-1]) * 0.72:
-            shared_tail = tail_match.group(0).strip()
-
-        enriched = []
-        for i, part in enumerate(parts):
-            clause = part
-            if i > 0 and shared_subj and not re.match(r"^(?:khi|nếu|trường\s+hợp|sinh\s+viên|người\s+học)\b", clause, flags=re.IGNORECASE):
-                clause = f"{shared_subj} {clause}"
-            if i < len(parts) - 1 and shared_tail:
-                c_low = clause.lower()
-                if not any(m in c_low for m in ("bao nhiêu", "thế nào", "ra sao", "gồm những gì", "bị trừ", "bị xử lý", "kỷ luật")):
-                    clause = f"{clause} {shared_tail}"
-            clause = re.sub(r"\s+", " ", clause).strip()
-            if len(tokenize_vietnamese_for_bm25(clause, include_bigrams=False)) < 3:
-                return []
-            if q_punct and not clause.endswith("?"):
-                clause = f"{clause}{q_punct}"
-            enriched.append(clause)
-        return enriched
-
-    def _retrieve_single_query(self, q_str: str, k: int = 6):
-        """
-        Truy xuất Hybrid Search đơn cho một vế/câu hỏi:
-        Dense Vector (ChromaDB) + Lexical BM25 (rank_bm25) + Reciprocal Rank Fusion (RRF)
-        + Mở rộng tự động trang liền kề cho bảng biểu/phụ lục vắt trang + Dual Refusal Gate.
-        """
-        q_clean = self._prepare_retrieval_query(q_str)
-        q_lower = q_clean.lower()
-        if not q_lower:
-            self.last_retrieval_debug = {"reason": "empty_query", "accepted": False}
-            return []
-
-        if is_greeting_or_chitchat(q_str):
-            self.last_retrieval_debug = {"reason": "greeting_or_chitchat", "accepted": False}
-            return []
-
-        if self._is_excluded_resolution_query(q_lower) or self._is_explicit_out_of_scope_query(
-            q_lower, vector_db=self.vector_db
-        ):
-            self.last_retrieval_debug = {"reason": "excluded_or_explicit_oos", "accepted": False}
-            return []
-
-        # 1. Truy xuất Dense Vector từ ChromaDB
-        try:
-            dense_results = self.vector_db.similarity_search_with_relevance_scores(
-                q_clean, k=max(HYBRID_DENSE_CANDIDATES, k * 4)
-            )
-        except Exception:
-            global _GLOBAL_VECTOR_DB
-            _GLOBAL_VECTOR_DB = None
-            self.vector_db = get_vector_db()
-            dense_results = self.vector_db.similarity_search_with_relevance_scores(
-                q_clean, k=max(HYBRID_DENSE_CANDIDATES, k * 4)
-            )
-
-        bm25_data = get_bm25_index(self.vector_db)
-        docs_corpus = bm25_data["docs"]
-        unigram_sets = bm25_data["unigram_sets"]
-        meta_unigram_sets = bm25_data.get("meta_unigram_sets", [])
-        meta_bigram_sets = bm25_data.get("meta_bigram_sets", [])
-        raw_idf = bm25_data["raw_idf"]
-        page_map = bm25_data["page_map"]
-        doc_key_to_idx = bm25_data["doc_key_to_idx"]
-        bm25_engine = bm25_data["bm25"]
-        departments = load_departments_config()
-
-        dense_rank = {}
-        dense_score = {}
-        extra_dense_docs = []
-        max_dense_score = 0.0
-        rank_counter = 0
-
-        for doc, rel_score in dense_results:
-            src_name = os.path.basename(str(doc.metadata.get("source", ""))).lower()
-            if src_name in EXCLUDED_SOURCE_FILES or src_name.startswith("nghi_quyet_"):
-                continue
-            score_val = float(rel_score)
-            if score_val > max_dense_score:
-                max_dense_score = score_val
-            try:
-                page_num = int(doc.metadata.get("page", 1))
-            except Exception:
-                page_num = 1
-            doc_key = (src_name, page_num, doc.page_content.strip())
-            idx = doc_key_to_idx.get(doc_key)
-            if idx is not None:
-                if idx not in dense_rank:
-                    rank_counter += 1
-                    dense_rank[idx] = rank_counter
-                    dense_score[idx] = score_val
-            else:
-                ensure_doc_department_metadata(doc, departments)
-                doc.metadata["similarity_score"] = score_val
-                extra_dense_docs.append(doc)
-
-        # 2. Chấm điểm Lexical BM25 toàn corpus
-        q_tokens = tokenize_vietnamese_for_bm25(q_clean, include_bigrams=True)
-        bm25_rank = {}
-        bm25_score_map = {}
-        max_bm25_score = 0.0
-
-        if bm25_engine is not None and q_tokens:
-            raw_scores = bm25_engine.get_scores(q_tokens)
-            ranked_bm25 = sorted(
-                ((i, float(s)) for i, s in enumerate(raw_scores) if float(s) > 0.0),
-                key=lambda x: x[1],
-                reverse=True,
-            )
-            if ranked_bm25:
-                max_bm25_score = ranked_bm25[0][1]
-            for pos, (idx, sc) in enumerate(ranked_bm25[:max(HYBRID_BM25_CANDIDATES, k * 4)], 1):
-                bm25_rank[idx] = pos
-                bm25_score_map[idx] = sc
-
-        # 3. Dual Refusal Gate tổng quát (Dense + BM25 + Độ phủ IDF từ vựng & Tiêu đề tài liệu động)
-        q_unigrams = []
-        seen_u = set()
-        for u in tokenize_vietnamese_for_bm25(q_clean, include_bigrams=False):
-            if len(u) >= 2 and u not in seen_u:
-                seen_u.add(u)
-                q_unigrams.append(u)
-
-        q_b_set_gate = {t for t in q_tokens if "_" in t}
-        total_q_idf = sum(raw_idf.get(u, 2.2) for u in q_unigrams) or 1.0
-        lexicon = get_corpus_lexicon(self.vector_db)
-        lex_match = lexicon.analyze_query(q_lower)
-        matched_codes = lex_match["matched_codes"]
-        matched_phrases = lex_match["matched_phrases"]
-        matched_distinctive = lex_match["matched_distinctive"]
-        anchor_strength = lex_match["anchor_strength"]
-
-        eval_candidates = set(list(dense_rank.keys())[:15]) | set(list(bm25_rank.keys())[:15])
-        best_idf_cov = 0.0
-        has_doc_title_anchor = False
-        has_code_candidate_hit = False
-        has_lexicon_candidate_hit = False
-
-        for idx in eval_candidates:
-            d_set = unigram_sets[idx]
-            cand_doc = docs_corpus[idx] if idx < len(docs_corpus) else None
-            cand_meta = (cand_doc.metadata or {}) if cand_doc is not None else {}
-            cand_title_low = str(cand_meta.get("title", "") or "").lower()
-            cand_text_low = str(getattr(cand_doc, "page_content", "") or "").lower()
-            if idx < len(meta_unigram_sets):
-                d_set = d_set | meta_unigram_sets[idx]
-                meta_u_hits = len(seen_u & meta_unigram_sets[idx])
-                meta_b_hits = len(q_b_set_gate & meta_bigram_sets[idx]) if idx < len(meta_bigram_sets) else 0
-                if meta_b_hits >= 2 or meta_u_hits >= 3:
-                    has_doc_title_anchor = True
-            if matched_codes and (matched_codes & d_set):
-                has_doc_title_anchor = True
-                has_code_candidate_hit = True
-            if matched_phrases:
-                for phr in matched_phrases:
-                    if phr in cand_title_low or phr in cand_text_low:
-                        has_lexicon_candidate_hit = True
-                        break
-            if not has_lexicon_candidate_hit and matched_distinctive:
-                if len(matched_distinctive & d_set) >= 2:
-                    has_lexicon_candidate_hit = True
-            matched_idf = sum(raw_idf.get(u, 2.2) for u in q_unigrams if u in d_set)
-            cov = matched_idf / total_q_idf
-            if cov > best_idf_cov:
-                best_idf_cov = cov
-
-        dense_strong = (max_dense_score >= HYBRID_STRONG_DENSE) and (
-            best_idf_cov >= HYBRID_IDF_COV_FLOOR or max_bm25_score >= HYBRID_MIN_BM25_WITH_DENSE
-        )
-        lexical_strong = (
-            (max_bm25_score >= HYBRID_STRONG_BM25)
-            and (best_idf_cov >= HYBRID_IDF_COV_STRONG)
-            and (max_dense_score >= 0.36)
-        ) or (
-            (max_bm25_score >= 44.0)
-            and (best_idf_cov >= 0.48)
-            and (max_dense_score >= 0.28)
-        )
-        both_moderate = (
-            (max_dense_score >= HYBRID_SIM_FLOOR)
-            and (max_bm25_score >= HYBRID_MIN_BM25_WITH_DENSE)
-            and (best_idf_cov >= 0.38)
-        ) or (
-            (max_dense_score >= 0.43)
-            and (max_bm25_score >= 18.0)
-            and (best_idf_cov >= 0.37)
-        ) or (
-            has_doc_title_anchor
-            and (max_bm25_score >= 16.0)
-            and (max_dense_score >= 0.33)
-            and (best_idf_cov >= 0.32)
-        )
-        corpus_adaptive_ok = (
-            has_doc_title_anchor
-            and has_code_candidate_hit
-            and (best_idf_cov >= 0.30)
-            and (max_dense_score >= 0.30 or max_bm25_score >= 12.0)
-        ) or (
-            has_lexicon_candidate_hit
-            and (anchor_strength >= 2.0)
-            and (best_idf_cov >= 0.35)
-            and (max_dense_score >= 0.38 or max_bm25_score >= 16.0)
-        )
-        accepted = bool(dense_strong or lexical_strong or both_moderate or corpus_adaptive_ok)
-
-        self.last_retrieval_debug = {
-            "max_dense": round(max_dense_score, 4),
-            "max_bm25": round(max_bm25_score, 4),
-            "best_idf_cov": round(best_idf_cov, 4),
-            "corpus_anchor_strength": round(anchor_strength, 2),
-            "accepted": accepted,
-            "reason": (
-                "dense_strong" if dense_strong else (
-                    "lexical_strong" if lexical_strong else (
-                        "both_moderate" if both_moderate else (
-                            "corpus_adaptive" if corpus_adaptive_ok else "dual_refusal_gate"
-                        )
-                    )
-                )
-            ),
-        }
-        if not accepted:
-            return []
-
-        # 4. Hợp nhất xếp hạng bằng Reciprocal Rank Fusion (RRF) + đồng thuận tiêu đề & từ hiếm IDF cao
-        candidate_indices = set(dense_rank.keys()) | set(bm25_rank.keys())
-        q_u_set = set(q_unigrams)
-        q_b_set = {t for t in q_tokens if "_" in t}
-        rare_q_terms = {u: raw_idf[u] for u in q_unigrams if raw_idf.get(u, 0.0) >= 2.2}
-        total_rare_idf = sum(rare_q_terms.values()) or 1.0
-
-        rrf_scores = {}
-        for idx in candidate_indices:
-            r_d = dense_rank.get(idx)
-            r_b = bm25_rank.get(idx)
-            score = 0.0
-            if r_d is not None:
-                score += HYBRID_DENSE_WEIGHT / (HYBRID_RRF_K + r_d)
-            if r_b is not None:
-                score += HYBRID_BM25_WEIGHT / (HYBRID_RRF_K + r_b)
-            if r_d is not None and r_d <= 8 and r_b is not None and r_b <= 8:
-                score += 0.0025
-            if rare_q_terms:
-                d_u_set = unigram_sets[idx]
-                matched_rare = sum(w for u, w in rare_q_terms.items() if u in d_u_set)
-                score += 0.015 * (matched_rare / total_rare_idf)
-            if idx < len(meta_unigram_sets) and q_u_set:
-                meta_hits = len(q_u_set & meta_unigram_sets[idx])
-                meta_b_hits = len(q_b_set & meta_bigram_sets[idx]) if idx < len(meta_bigram_sets) else 0
-                if meta_b_hits >= 2 or meta_hits >= 4:
-                    score += 0.025 * min((meta_hits + 2 * meta_b_hits) / max(len(q_u_set) + 2, 1), 1.0)
-                elif meta_hits >= 2:
-                    score += 0.005 * (meta_hits / max(len(q_u_set), 1))
-            rrf_scores[idx] = score
-
-        sorted_indices = sorted(
-            candidate_indices,
-            key=lambda i: (rrf_scores[i], bm25_score_map.get(i, 0.0), dense_score.get(i, 0.0)),
-            reverse=True,
-        )
-
-        # Lấy top k tài liệu RRF chính, bảo đảm Top-1 của mỗi kênh luôn nằm trong nhóm neo đầu (<= vị trí 2)
-        selected_indices = list(sorted_indices[:k])
-        top_bm25_indices = [idx for idx, _r in sorted(bm25_rank.items(), key=lambda x: x[1])[:2]]
-        top_dense_indices = [idx for idx, _r in sorted(dense_rank.items(), key=lambda x: x[1])[:2]]
-
-        if top_bm25_indices and top_bm25_indices[0] not in selected_indices[:3]:
-            b0 = top_bm25_indices[0]
-            if b0 in selected_indices:
-                selected_indices.remove(b0)
-            else:
-                selected_indices.pop()
-            selected_indices.insert(min(1, len(selected_indices)), b0)
-
-        for must_idx in top_bm25_indices[1:] + top_dense_indices:
-            if must_idx not in selected_indices and len(selected_indices) > 0:
-                for rep_pos in range(len(selected_indices) - 1, 2, -1):
-                    cand_rep = selected_indices[rep_pos]
-                    if cand_rep not in top_bm25_indices and cand_rep not in top_dense_indices:
-                        selected_indices[rep_pos] = must_idx
-                        break
-        selected_set = set(selected_indices)
-
-        # 5. Mở rộng ngữ cảnh liên tục có phân bổ công bằng cho Top-4 neo (tối đa 2-3 đoạn/neo)
-        # Giúp không để neo đầu chiếm hết ngân sách và nối trọn vẹn Điều dài + Bảng vắt trang
-        adjacent_extras = []
-        max_neighbor_adds = 4
-        max_total = 7
-        for anchor_pos, anchor_idx in enumerate(selected_indices[:4]):
-            if len(adjacent_extras) >= max_neighbor_adds:
-                break
-            anchor_doc = docs_corpus[anchor_idx]
-            src_name = os.path.basename(str(anchor_doc.metadata.get("source", ""))).lower()
-            try:
-                page_num = int(anchor_doc.metadata.get("page", 1))
-            except Exception:
-                page_num = 1
-            same_page_indices = page_map.get((src_name, page_num), [])
-            is_table_like = self._looks_like_table_or_split_page(anchor_doc.page_content, len(same_page_indices))
-            starts_with_heading = bool(re.match(r"^\s*(?:Điều\s+\d+|Chương\s+)", anchor_doc.page_content, flags=re.IGNORECASE))
-
-            neighbor_candidates = []
-            # Khi đoạn neo không bắt đầu bằng tiêu đề Điều/Chương, luôn ưu tiên đưa đoạn liền trước (-1)
-            # cùng file nguồn lên đầu danh sách để nối trọn vẹn phần đầu các điều dài vắt qua trang
-            has_prev_same_src = False
-            if anchor_idx - 1 >= 0:
-                prv_src = os.path.basename(str(docs_corpus[anchor_idx - 1].metadata.get("source", ""))).lower()
-                if prv_src == src_name:
-                    has_prev_same_src = True
-                    if not starts_with_heading:
-                        neighbor_candidates.append(anchor_idx - 1)
-
-            # Các đoạn cùng trang để giữ đủ Khoản a, b, c của cùng một Điều
-            for sibling_idx in same_page_indices:
-                if sibling_idx != anchor_idx and sibling_idx not in neighbor_candidates:
-                    neighbor_candidates.append(sibling_idx)
-            # Nối tiếp trang kế tiếp (+1), bổ sung đoạn liền trước (-1) nếu là bảng/đầu trang khi đã có tiêu đề
-            tail_base = same_page_indices[-1] if same_page_indices else anchor_idx
-            if tail_base + 1 < len(docs_corpus):
-                nxt_src = os.path.basename(str(docs_corpus[tail_base + 1].metadata.get("source", ""))).lower()
-                if nxt_src == src_name and (tail_base + 1) not in neighbor_candidates:
-                    neighbor_candidates.append(tail_base + 1)
-            if has_prev_same_src and (anchor_idx - 1) not in neighbor_candidates:
-                if is_table_like or (same_page_indices and anchor_idx == same_page_indices[0]):
-                    neighbor_candidates.append(anchor_idx - 1)
-            extra_forward_steps = (2, 3) if anchor_pos == 0 else (2,)
-            for step in extra_forward_steps:
-                cand_idx = tail_base + step
-                if cand_idx < len(docs_corpus):
-                    nxt_src = os.path.basename(str(docs_corpus[cand_idx].metadata.get("source", ""))).lower()
-                    if nxt_src == src_name and cand_idx not in neighbor_candidates:
-                        neighbor_candidates.append(cand_idx)
-
-            per_anchor_cap = 3 if anchor_pos == 0 else 2
-            added_for_anchor = 0
-            for nb_idx in neighbor_candidates:
-                if nb_idx not in selected_set and nb_idx not in adjacent_extras:
-                    adjacent_extras.append(nb_idx)
-                    added_for_anchor += 1
-                    if len(adjacent_extras) >= max_neighbor_adds or added_for_anchor >= per_anchor_cap:
-                        break
-
-        # Chèn đoạn nối trang liền kề ngay sau 3 kết quả anchor chính để luôn giữ đủ cả đoạn trước và đoạn sau của anchor đầu trong docs[:5]
-        insert_pos = min(3, len(selected_indices))
-        ordered_indices = selected_indices[:insert_pos] + adjacent_extras + selected_indices[insert_pos:]
-
-        result_docs = []
-        for idx in ordered_indices[:max_total]:
-            base_doc = docs_corpus[idx]
-            meta_copy = dict(base_doc.metadata)
-            meta_copy["similarity_score"] = round(dense_score.get(idx, max(HYBRID_SIM_FLOOR, max_dense_score)), 4)
-            meta_copy["bm25_score"] = round(bm25_score_map.get(idx, 0.0), 4)
-            meta_copy["rrf_score"] = round(rrf_scores.get(idx, 0.0), 6)
-            result_docs.append(Document(page_content=base_doc.page_content, metadata=meta_copy))
-
-        if not result_docs and extra_dense_docs:
-            return extra_dense_docs[:k]
-        return result_docs
-
-    def filter_documents(self, query: str, k: int = 6):
-        """
-        Truy xuất Hybrid Search tổng quát (hỗ trợ cả câu đơn lẫn câu hỏi ghép nhiều vế):
-        Với câu hỏi ghép nhiều hành vi/quy định độc lập, truy xuất cho cả câu đầy đủ lẫn
-        từng vế con rồi trộn xen kẽ (round-robin, khử trùng lặp) tối đa 7 đoạn trích.
-        """
-        raw_q = str(query or "")
-        if len(raw_q) > MAX_QUERY_LENGTH or is_prompt_injection(raw_q):
-            self.last_retrieval_debug = {"reason": "security_or_length_block", "accepted": False}
-            return []
-        norm_query = normalize_chat_slang(raw_q)
-        if is_greeting_or_chitchat(norm_query):
-            self.last_retrieval_debug = {"reason": "greeting_or_chitchat", "accepted": False}
-            return []
-        q_low_raw = norm_query.lower()
-        if self._is_excluded_resolution_query(q_low_raw) or self._is_explicit_out_of_scope_query(
-            q_low_raw, vector_db=self.vector_db
-        ):
-            self.last_retrieval_debug = {"reason": "excluded_or_explicit_oos", "accepted": False}
-            return []
-
-        prepared_query = self._prepare_retrieval_query(norm_query)
-        primary_docs = self._retrieve_single_query(prepared_query, k=k)
-        primary_debug = dict(self.last_retrieval_debug)
-
-        sub_clauses = self._split_compound_clauses(prepared_query)
-        if not sub_clauses:
-            self.last_retrieval_debug = primary_debug
-            return primary_docs
-
-        clause_doc_lists = []
-        for clause in sub_clauses:
-            c_docs = self._retrieve_single_query(clause, k=k)
-            if c_docs:
-                clause_doc_lists.append(c_docs)
-
-        all_lists = ([primary_docs] if primary_docs else []) + clause_doc_lists
-        if not all_lists:
-            self.last_retrieval_debug = primary_debug
-            return []
-
-        merged_docs = []
-        seen_keys = set()
-        max_merged = 7
-        max_len = max(len(lst) for lst in all_lists)
-
-        for pos in range(max_len):
-            for lst in all_lists:
-                if pos >= len(lst):
-                    continue
-                doc = lst[pos]
-                src_name = os.path.basename(str(doc.metadata.get("source", ""))).lower()
-                try:
-                    page_num = int(doc.metadata.get("page", 1))
-                except Exception:
-                    page_num = 1
-                dedup_key = (src_name, page_num, doc.page_content.strip())
-                if dedup_key in seen_keys:
-                    continue
-                seen_keys.add(dedup_key)
-                merged_docs.append(doc)
-                if len(merged_docs) >= max_merged:
-                    break
-            if len(merged_docs) >= max_merged:
-                break
-
-        self.last_retrieval_debug = {
-            **primary_debug,
-            "accepted": bool(merged_docs),
-            "compound_clauses": sub_clauses,
-            "merged_count": len(merged_docs),
-        }
-        return merged_docs
-
-    def invoke(self, inputs):
-        if isinstance(inputs, str):
-            inputs = {"input": inputs}
-        query = inputs.get("input", "").strip()
-        if inputs.get("chat_history"):
-            query = rewrite_conversational_query(query, inputs.get("chat_history"))
-
-        docs = self.filter_documents(query, k=6)
-
-        if not docs:
-            return {
-                "answer": REFUSAL_MESSAGE,
-                "context": [],
-                "is_refusal": True,
-                "is_out_of_scope": True
-            }
-
-        context_parts = []
-        for doc in docs[:5]:
-            src_file = os.path.basename(doc.metadata.get("source", "Tài liệu"))
-            page = doc.metadata.get("page", 1)
-            header_line = f"--- [VĂN BẢN: {doc.metadata.get('title', src_file)} | Năm ban hành: {doc.metadata.get('year', 'Chưa rõ')} | Số hiệu: {doc.metadata.get('doc_code', '')} | Trang {page}] ---"
-            context_parts.append(f"{header_line}\n{clip_context_text(doc.page_content)}")
-
-        context_str = "\n\n".join(context_parts)
-        formatted_prompt = self.prompt.format(context=context_str, input=query)
-        try:
-            raw_answer = self.llm.invoke(formatted_prompt)
-        except Exception as llm_err:
-            fallback_ans = build_extractive_offline_fallback(query, docs, err=llm_err)
-            return {
-                "answer": fallback_ans,
-                "context": docs,
-                "is_refusal": False,
-                "api_error": True,
-                "offline_fallback": True,
-            }
-        answer = raw_answer if isinstance(raw_answer, str) else getattr(raw_answer, 'content', str(raw_answer))
-        if strip_think_tags(answer).strip() == "REFUSAL_MESSAGE":
-            answer = REFUSAL_MESSAGE
-        answer = sanitize_no_markdown_tables(answer)
-        is_refusal = is_llm_refusal_answer(answer)
-
-        return {
-            "answer": answer,
-            "context": docs,
-            "is_refusal": is_refusal
-        }
-
-    def as_retriever(self, search_kwargs=None):
-        kwargs = search_kwargs or {"k": 6, "fetch_k": 15}
-        return self.vector_db.as_retriever(search_type="mmr", search_kwargs=kwargs)
-
-
-# =======================================================
-# BỘ NHỚ ĐỆM SINGLETON (MODULE-LEVEL CACHE) TĂNG TỐC KHỞI ĐỘNG < 1 GIÂY
-# =======================================================
-_GLOBAL_EMBEDDINGS = None
-_GLOBAL_VECTOR_DB = None
-_GLOBAL_LLM = None
-_GLOBAL_CHAIN = None
-_GLOBAL_REWRITER_LLM = None
-_GLOBAL_BM25_DATA = None
-_BM25_BY_DB_ID = {}
-_GLOBAL_CORPUS_LEXICON = None
-_LEXICON_BY_DB_ID = {}
-_LAST_DATA_DIR_SIGNATURE = None
-_AUTO_SYNC_LOCK = threading.RLock()
-_DEAD_GROQ_MODELS = set()
-_COOLDOWN_GROQ_MODELS: dict[str, float] = {}
-_GROQ_CLIENTS_CACHE = {}
-_TOML_SECRETS_CACHE: dict | None = None
-_CURRENT_KEY_INDEX = 0
-_CURRENT_GROQ_KEY_INDEX = 0
-_GROQ_STATE_LOCK = threading.Lock()
-
-MAX_CONTEXT_SNIPPET_CHARS = 680
+    limit = max(8, max_chars - (1 if ellipsis else 0))
+    cut = s[:limit]
+    if limit < len(s) and not s[limit].isspace():
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip(" ,.;:-–—/([")
+    return f"{cut}…" if ellipsis and cut else (cut or s[:max_chars])
 
 
 _THINK_CLOSED_RE = re.compile(r"<think(?:ing)?\b[^>]*>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
@@ -1281,7 +435,6 @@ _THINK_ORPHAN_CLOSE_RE = re.compile(r"</think(?:ing)?>", re.IGNORECASE)
 
 
 def strip_think_tags(text: str) -> str:
-    """Loại bỏ triệt để mọi thẻ suy luận <think>...</think> hoặc <thinking>...</thinking> (kể cả chưa đóng)."""
     if not text:
         return ""
     s = str(text)
@@ -1292,106 +445,83 @@ def strip_think_tags(text: str) -> str:
 
 
 class ThinkTagStreamFilter:
-    """
-    Bộ lọc trạng thái (Stateful O(1) Memory Stream Filter) cắt bỏ hoàn toàn khối <think>...</think>
-    và <thinking>...</thinking> theo thời gian thực ngay cả khi thẻ bị xẻ nhỏ qua nhiều chunk SSE.
-    Giữ nguyên các ký tự toán học bình thường như '< 2,5' hoặc '< 80%' mà không làm trễ luồng chữ.
-    """
-
-    _OPEN_TAG_RE = re.compile(r"<think(?:ing)?(?:\s[^>]*)?>", re.IGNORECASE)
-    _CLOSE_TAG_RE = re.compile(r"</think(?:ing)?>", re.IGNORECASE)
-    _PARTIAL_OPEN_RE = re.compile(
-        r"<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?(?:\s[^>]*)?$",
-        re.IGNORECASE,
-    )
-    _PARTIAL_OPEN_ATTR_RE = re.compile(r"<think(?:ing)?\b[^>]*$", re.IGNORECASE)
-    _PARTIAL_CLOSE_RE = re.compile(
-        r"<(?:/(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?)?)?$",
-        re.IGNORECASE,
-    )
-
-    def __init__(self) -> None:
-        self._buf: str = ""
-        self._in_think: bool = False
-        self._emitted_any_visible: bool = False
-        self._trim_leading_ws: bool = False
+    def __init__(self):
+        self._in_think = False
+        self._buf = ""
+        self._emitted_any_visible = False
 
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""
         self._buf += str(chunk)
         out_parts: list[str] = []
-
         while self._buf:
             if self._in_think:
-                m_close = self._CLOSE_TAG_RE.search(self._buf)
+                m_close = re.search(r"</think(?:ing)?>", self._buf, flags=re.IGNORECASE)
                 if m_close:
                     self._buf = self._buf[m_close.end():]
-                    self._trim_leading_ws = not self._emitted_any_visible
                     self._in_think = False
+                    if not self._emitted_any_visible:
+                        self._buf = self._buf.lstrip("\r\n ")
                     continue
-
-                m_part_close = self._PARTIAL_CLOSE_RE.search(self._buf)
-                self._buf = m_part_close.group(0) if m_part_close else ""
+                keep = min(len(self._buf), 12)
+                self._buf = self._buf[-keep:]
                 break
-
-            if self._trim_leading_ws:
-                self._buf = self._buf.lstrip("\r\n ")
-                if not self._buf:
-                    break
-                self._trim_leading_ws = False
-
-            m_open = self._OPEN_TAG_RE.search(self._buf)
-            if m_open:
-                before = self._buf[:m_open.start()]
-                if before:
-                    out_parts.append(before)
-                    self._emitted_any_visible = True
-                self._buf = self._buf[m_open.end():]
-                self._in_think = True
-                continue
-
-            hold_idx = len(self._buf)
-            m_attr = self._PARTIAL_OPEN_ATTR_RE.search(self._buf)
-            if m_attr:
-                hold_idx = min(hold_idx, m_attr.start())
             else:
-                m_part = self._PARTIAL_OPEN_RE.search(self._buf)
-                if m_part:
-                    hold_idx = min(hold_idx, m_part.start())
-
-            emit_text = self._buf[:hold_idx]
-            if emit_text:
-                out_parts.append(emit_text)
+                m_open = re.search(r"<think(?:ing)?\b[^>]*>", self._buf, flags=re.IGNORECASE)
+                if m_open:
+                    before = self._buf[:m_open.start()]
+                    if before:
+                        out_parts.append(before)
+                    self._buf = self._buf[m_open.end():]
+                    self._in_think = True
+                    continue
+                m_orphan = re.search(r"</think(?:ing)?>", self._buf, flags=re.IGNORECASE)
+                if m_orphan:
+                    before = self._buf[:m_orphan.start()]
+                    if before:
+                        out_parts.append(before)
+                    self._buf = self._buf[m_orphan.end():]
+                    continue
+                lt_idx = self._buf.rfind("<")
+                if lt_idx != -1 and (len(self._buf) - lt_idx) <= 16:
+                    tail = self._buf[lt_idx:].lower()
+                    if any(p.startswith(tail) or tail.startswith(p) for p in ("<think", "<thinking", "</think", "</thinking")):
+                        safe_head = self._buf[:lt_idx]
+                        if safe_head:
+                            out_parts.append(safe_head)
+                        self._buf = self._buf[lt_idx:]
+                        break
+                out_parts.append(self._buf)
+                self._buf = ""
+        combined = "".join(out_parts)
+        if not self._emitted_any_visible and combined:
+            combined = combined.lstrip("\r\n")
+            if combined.strip():
                 self._emitted_any_visible = True
-            self._buf = self._buf[hold_idx:]
-            break
-
-        return "".join(out_parts)
+        return combined
 
     def flush(self) -> str:
         if self._in_think:
             self._buf = ""
             self._in_think = False
             return ""
-        rem = self._buf
+        rem = _THINK_ORPHAN_CLOSE_RE.sub("", self._buf)
+        rem = _THINK_UNCLOSED_TAIL_RE.sub("", rem)
         self._buf = ""
-        if rem:
-            self._emitted_any_visible = True
+        if not self._emitted_any_visible:
+            rem = rem.lstrip("\r\n")
         return rem
 
 
 def is_llm_refusal_answer(text: str) -> bool:
-    """
-    Nhận diện thống nhất mọi phản hồi từ chối ngoài phạm vi / gián đoạn / lỗi hệ thống từ LLM
-    (sau khi loại bỏ thẻ <think>) để đồng bộ chuẩn xác verified=False & contact=None.
-    Bảo vệ câu trả lời ghép 'nửa trong – nửa ngoài' (Hybrid) có trích xuất quy định hợp lệ.
-    """
     cleaned = strip_think_tags(text or "").strip()
     t = cleaned.lower()
     if not t or re.fullmatch(r"refusal_message", t):
         return True
     if REFUSAL_MESSAGE.lower() in t:
+        return True
+    if "không được đề cập trong các văn bản" in t or "nằm ngoài phạm vi dữ liệu" in t:
         return True
     if "phản hồi bị gián đoạn giữa chừng" in t:
         return True
@@ -1402,98 +532,52 @@ def is_llm_refusal_answer(text: str) -> bool:
 
     refusal_cues = (
         "không được đề cập",
-        "nằm ngoài phạm vi dữ liệu",
-        "ngoài phạm vi dữ liệu quy chế",
-        "tài liệu không quy định",
-        "tài liệu tham khảo không quy định",
+        "tài liệu hiện có không đề cập",
         "văn bản hiện tại không quy định",
-        "văn bản quy chế không đề cập",
-        "tài liệu được cung cấp không đề cập",
-        "chưa quy định về",
-        "chưa được quy định trong",
-        "không có quy định về",
-        "không tìm thấy quy định",
-        "không có thông tin trong tài liệu",
+        "tài liệu không đề cập",
+        "chưa được đề cập trong",
+        "không tìm thấy thông tin",
+        "nhà trường không tuyển",
+        "không có ngành",
     )
-    if any(cue in t for cue in refusal_cues):
-        has_hybrid_affirmative_bullets = False
-        if len(t) >= 220:
-            bullets = [ln.strip() for ln in cleaned.splitlines() if ln.strip().startswith(("-", "*", "•"))]
-            affirmative_cues = ("tín chỉ", "học bổng", "miễn", "giảm", "học phí", "ngày ctxh", "điều ", "thang ")
-            for b in bullets:
-                b_low = b.lower()
-                if not any(cue in b_low for cue in refusal_cues) and any(ac in b_low for ac in affirmative_cues):
-                    has_hybrid_affirmative_bullets = True
-                    break
-        if not has_hybrid_affirmative_bullets:
-            return True
-
-    has_legal_citation = bool(
-        re.search(r"\b(?:điều|khoản|mục|chương|quyết\s+định|phụ\s+lục)\s+[ivxlcdm\d]+", t)
-    )
-    if len(t) < 220 and not has_legal_citation and any(kw in t for kw in ("không được đề cập", "ngoài phạm vi dữ liệu")):
+    if any(cue in t for cue in refusal_cues) and len(t) < 260:
         return True
     return False
 
 
 def sanitize_no_markdown_tables(text: str) -> str:
-    """
-    Hậu xử lý đảm bảo tuyệt đối không còn thẻ <think>, bảng kẻ bằng dấu gạch đứng (| ... |) hoặc thẻ <br>:
-    Tự động chuyển mọi bảng Markdown (nhiều dòng hoặc bị gộp 1 dòng) thành các gạch đầu dòng phân cấp rõ ràng.
-    """
     if not text:
         return ""
-    s = strip_think_tags(str(text))
-    if not s:
-        return ""
-    s = re.sub(r"<br\s*/?>", "; ", s, flags=re.IGNORECASE)
-
-    # Nếu bảng Markdown bị gộp trên cùng 1 dòng (ví dụ: "| Cột 1 | Cột 2 | |---|---| | A | B |")
-    if "|---" in s or "| ---" in s or " :---" in s:
-        s = re.sub(r"\|\s*\|\s*(?=[-:]+\s*\|)", "|\n|", s)
-        s = re.sub(r"(\|[\s\-:]+\|)\s*\|", r"\1\n|", s)
-        s = re.sub(r"\|\s*\|\s*(?=\*\*|[A-Za-zÀ-ỹ0-9])", "|\n|", s)
-
+    s = re.sub(r"<br\s*/?>", "; ", str(text), flags=re.IGNORECASE)
     lines = s.splitlines()
     out_lines: list[str] = []
     i = 0
     n = len(lines)
 
     def _split_pipe_row(row_line: str) -> list[str]:
-        inner = row_line.strip()
-        if inner.startswith("|"):
-            inner = inner[1:]
-        if inner.endswith("|"):
-            inner = inner[:-1]
+        inner = row_line.strip().strip("|")
         return [re.sub(r"\s+", " ", c).strip() for c in inner.split("|")]
 
     def _is_sep_row(cells: list[str]) -> bool:
-        return bool(cells) and all(not c or bool(re.match(r"^[:\-]+$", c)) for c in cells)
+        return bool(cells) and all(not c or re.fullmatch(r"[:\-]+", c) for c in cells)
 
     while i < n:
         line_str = lines[i].strip()
         if line_str.count("|") >= 2 and (line_str.startswith("|") or (i + 1 < n and re.search(r"\|[\s\-:]+\|", lines[i + 1]))):
-            table_rows: list[list[str]] = []
+            table_rows = []
             while i < n and lines[i].strip().count("|") >= 2:
                 cells = _split_pipe_row(lines[i])
                 if cells and any(cells):
                     table_rows.append(cells)
                 i += 1
-
             has_sep = any(_is_sep_row(r) for r in table_rows)
             data_rows = [r for r in table_rows if not _is_sep_row(r)]
             if has_sep and len(data_rows) >= 2:
                 headers = [re.sub(r"^\*\*|\*\*$", "", h).strip() for h in data_rows[0]]
-                last_first_col = ""
                 for r in data_rows[1:]:
                     if not any(r):
                         continue
-                    c0 = r[0].strip() if len(r) > 0 else ""
-                    if c0 in ("", "-", "–", "—") and last_first_col:
-                        c0 = last_first_col
-                    elif c0:
-                        last_first_col = c0
-                    c0_clean = re.sub(r"^\*\*|\*\*$", "", c0).strip()
+                    c0 = re.sub(r"^\*\*|\*\*$", "", (r[0] if r else "").strip()).strip()
                     sub_parts = []
                     for col_idx in range(1, len(r)):
                         val = r[col_idx].strip()
@@ -1501,132 +585,829 @@ def sanitize_no_markdown_tables(text: str) -> str:
                             continue
                         hdr = headers[col_idx] if col_idx < len(headers) and headers[col_idx] else f"Cột {col_idx + 1}"
                         sub_parts.append(f"{hdr}: {val}")
-                    if c0_clean and sub_parts:
-                        out_lines.append(f"- **{c0_clean}**:")
-                        for sp in sub_parts:
-                            out_lines.append(f"  - {sp}")
-                    elif c0_clean:
-                        out_lines.append(f"- **{c0_clean}**")
+                    if c0 and sub_parts:
+                        out_lines.append(f"- **{c0}**: " + "; ".join(sub_parts))
+                    elif c0:
+                        out_lines.append(f"- **{c0}**")
                     elif sub_parts:
                         out_lines.append("- " + "; ".join(sub_parts))
                 continue
-            else:
-                for r in data_rows:
-                    non_empty = [c for c in r if c and c not in ("-", "–", "—")]
-                    if non_empty:
-                        out_lines.append("- " + " — ".join(non_empty))
-                continue
-
+            for r in data_rows:
+                non_empty = [c for c in r if c and c not in ("-", "–", "—")]
+                if non_empty:
+                    out_lines.append("- " + " — ".join(non_empty))
+            continue
         out_lines.append(lines[i])
         i += 1
-
     return "\n".join(out_lines).strip()
 
 
 def clip_context_text(text: str, max_chars: int = MAX_CONTEXT_SNIPPET_CHARS) -> str:
-    """Giới hạn độ dài mỗi đoạn trích đưa vào prompt LLM để tiết kiệm token và tránh chạm trần TPM."""
     clean = str(text or "").strip()
     if len(clean) <= max_chars:
         return clean
-    return clean[:max_chars].rstrip() + "..."
-
-# Tham số tổng quát cho Hybrid Search (Dense + BM25 + RRF + Dual Refusal Gate)
-HYBRID_RRF_K = 20
-HYBRID_DENSE_WEIGHT = 1.0
-HYBRID_BM25_WEIGHT = 1.35
-HYBRID_DENSE_CANDIDATES = 30
-HYBRID_BM25_CANDIDATES = 30
-HYBRID_SIM_FLOOR = 0.39
-HYBRID_STRONG_DENSE = 0.51
-HYBRID_STRONG_BM25 = 32.5
-HYBRID_MIN_BM25_WITH_DENSE = 29.0
-HYBRID_IDF_COV_STRONG = 0.44
-HYBRID_IDF_COV_FLOOR = 0.35
-
-# Chuẩn hóa viết tắt hành chính phổ biến tại VLUTE để BM25 nhận diện đồng nhất
-_ACADEMIC_ACRONYM_EXPANSIONS = {
-    "ctsv": ("công", "tác", "sinh", "viên"),
-    "ctxh": ("công", "tác", "xã", "hội"),
-    "kkht": ("khuyến", "khích", "học", "tập"),
-    "attt": ("an", "toàn", "thông", "tin"),
-    "khtc": ("kế", "hoạch", "tài", "chính"),
-    "cvht": ("cố", "vấn", "học", "tập"),
-    "cbvc": ("cán", "bộ", "viên", "chức"),
-    "cđr": ("chuẩn", "đầu", "ra"),
-    "cdr": ("chuẩn", "đầu", "ra"),
-    "ctđt": ("chương", "trình", "đào", "tạo"),
-    "đrl": ("điểm", "rèn", "luyện"),
-    "drl": ("điểm", "rèn", "luyện"),
-}
-
-_ACADEMIC_SYNONYM_BIGRAMS = {
-    "thi_hộ": ("thi", "thay", "kiểm", "tra", "thi_thay", "tra_thay"),
-    "học_hộ": ("học", "thay", "học_thay"),
-    "nhờ_người": ("nhờ", "thay", "thi_thay"),
-    "rớt_môn": ("học", "lại", "điểm", "c", "học_lại", "điểm_c"),
-    "nợ_môn": ("học", "lại", "điểm", "c", "học_lại", "điểm_c"),
-    "môn_học": ("học", "phần", "học_phần"),
-    "thầy_cô": ("giảng", "viên", "giảng_viên"),
-    "ai_dạy": ("giảng", "viên", "phụ", "trách", "giảng_viên", "phụ_trách"),
-    "tính_điểm": ("kiểm", "tra", "đánh", "giá", "hệ", "số", "đánh_giá", "hệ_số"),
-    "chấm_điểm": ("kiểm", "tra", "đánh", "giá", "hệ", "số", "đánh_giá", "hệ_số"),
-    "trang_phục": ("quy", "tắc", "ứng", "xử", "quy_tắc", "ứng_xử"),
-    "mạng_xã": ("quy", "tắc", "ứng", "xử", "quy_tắc", "ứng_xử"),
-    "hút_thuốc": ("quy", "tắc", "ứng", "xử", "khuôn", "viên", "ứng_xử"),
-    "rượu_bia": ("quy", "tắc", "ứng", "xử", "khuôn", "viên", "ứng_xử"),
-}
-
-_BM25_STOPWORDS = frozenset({
-    "là", "của", "và", "các", "những", "trong", "cho", "về", "với", "được", "bị",
-    "khi", "nào", "gì", "sao", "thế", "tại", "theo", "từ", "đến", "hoặc", "hay",
-    "có", "không", "thì", "mà", "này", "đó", "kia", "nếu", "để", "như", "rằng",
-    "cái", "việc", "sự", "một", "sẽ", "đã", "đang", "do", "bởi", "qua", "vào",
-    "ra", "lên", "xuống", "lại", "nữa", "cũng", "đều", "phải", "cần", "nên",
-    "bao", "nhiêu", "làm", "gồm", "vậy", "nhé", "nhỉ", "ạ", "ơi", "vì",
-    "trên", "dưới", "sau", "trước", "giữa", "bằng", "nơi", "nhất", "hơn", "kém",
-    "từng", "mỗi", "mọi", "tất", "cả", "còn", "hỏi", "xin", "cho_biết", "biết",
-    "thế_nào", "như_thế", "như_nào", "ra_sao", "có_thể", "hay_không", "lucas", "ad",
-})
+    return _truncate_at_word_boundary(clean, max_chars, ellipsis=True)
 
 
-def tokenize_vietnamese_for_bm25(text: str, include_bigrams: bool = True) -> list[str]:
-    """Chuẩn hóa và tách từ tiếng Việt (unigram + bigram + mã văn bản) cho BM25."""
+def tokenize_vietnamese_for_bm25(text: str, include_bigrams: bool = True, auto_acronyms: dict | None = None) -> list[str]:
+    """Tách từ tiếng Việt tổng quát kết hợp mở rộng từ viết tắt tự sinh từ CorpusAdaptiveLexicon."""
     if not text:
         return []
     normalized = unicodedata.normalize("NFC", str(text)).lower()
-    normalized = re.sub(r"(\d),(\d)", r"\1.\2", normalized)
+    normalized = re.sub(r"(\d),(\d{1,2})(?!\d)", r"\1.\2", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip()
 
-    # Giữ lại các mã hiệu có gạch nối hoặc gạch chéo (vd: bm-kh-10a, qt-sv-04, 201/qd-dhspktvl)
-    compound_codes = re.findall(r"[0-9a-zđ]+(?:[-/][0-9a-zđ]+)+", normalized)
+    compound_codes = re.findall(r"[0-9a-zđ]+(?:[-_/][0-9a-zđ]+)+", normalized)
+    raw_tokens = re.findall(r"\d+(?:[.,]\d+)+|[^\W_]+", normalized, flags=re.UNICODE)
 
-    # Tách từ tiếng Việt và số thập phân (giữ 3.2, 0.5 nhưng bỏ dấu câu cuối câu)
-    raw_tokens = re.findall(r"\d+\.\d+|[^\W_]+", normalized, flags=re.UNICODE)
+    acr_map = auto_acronyms
+    if acr_map is None and _GLOBAL_CORPUS_LEXICON is not None and _GLOBAL_CORPUS_LEXICON._loaded:
+        acr_map = _GLOBAL_CORPUS_LEXICON.auto_acronyms
+    merged_acr = {**_ADMIN_ABBR_TO_PHRASE, **(acr_map or {})}
+
     content_unigrams = []
     for tok in raw_tokens:
-        if tok in _BM25_STOPWORDS:
+        if tok in _VN_GRAMMAR_STOPWORDS:
             continue
         content_unigrams.append(tok)
-        if tok in _ACADEMIC_ACRONYM_EXPANSIONS:
-            content_unigrams.extend(_ACADEMIC_ACRONYM_EXPANSIONS[tok])
+        if tok in merged_acr:
+            expanded_words = [w for w in merged_acr[tok].split() if w not in _VN_GRAMMAR_STOPWORDS]
+            content_unigrams.extend(expanded_words)
         if tok.isdigit() and len(tok) == 2 and tok.startswith("0"):
             content_unigrams.append(tok.lstrip("0") or "0")
+
+    # Chiều ngược lại: cụm đầy đủ (chi phí học tập / miễn giảm học phí / chính sách) -> bổ sung từ viết tắt (cpht / mghp / cs)
+    for rx, abbr_tok, canon_phr in _ADMIN_PHRASE_TO_ABBR:
+        if rx.search(normalized):
+            if abbr_tok not in content_unigrams:
+                content_unigrams.append(abbr_tok)
+            for cw in canon_phr.split():
+                if cw not in _VN_GRAMMAR_STOPWORDS and cw not in content_unigrams:
+                    content_unigrams.append(cw)
 
     tokens = list(content_unigrams)
     tokens.extend(compound_codes)
 
     if include_bigrams and len(content_unigrams) >= 2:
         for i in range(len(content_unigrams) - 1):
-            bg = f"{content_unigrams[i]}_{content_unigrams[i + 1]}"
-            tokens.append(bg)
-            if bg in _ACADEMIC_SYNONYM_BIGRAMS:
-                tokens.extend(_ACADEMIC_SYNONYM_BIGRAMS[bg])
-
+            tokens.append(f"{content_unigrams[i]}_{content_unigrams[i + 1]}")
     return tokens
 
 
-def _expand_bm25_corpus(raw_docs: list[str], raw_metas: list[dict], departments: dict):
-    """Xây dựng chỉ mục BM25Okapi, bản đồ trang (page_map) và trọng số IDF thô."""
+_DATE_LIKE_RE = re.compile(r"(?:\d{1,2}\s*[/\-.]\s*\d{1,2}(?:\s*[/\-.]\s*\d{2,4})?|ngày\s+\d{1,2}\b)", re.IGNORECASE)
+_VN_VOWELS = frozenset("aeiouyàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ")
+_ENTITY_COLUMN_RE = re.compile(
+    r"(?:^|[|\]\n])\s*([^|:\n\[\]]{0,40}?(?:ngành|học phần|môn học|chương trình)[^|:\n\[\]]{0,25}?)\s*:\s*([^|\n]{3,80})",
+    re.IGNORECASE,
+)
+_PROPER_NOUN_RE = re.compile(r"\b(?:[A-ZĐ][a-zà-ỹđ]+\s+){2,5}[A-ZĐ][a-zà-ỹđ]+\b")
+_CODE_RANK_RE = re.compile(r"^(?:\d{7}(?:_[a-z0-9]+)?|[a-z]{1,4}\d{2,5}(?:_[a-z0-9]+)?|[a-z]{2,4}-[a-z]{2,4}-\d{1,4})$")
+_FORM_META_PREFIX_RE = re.compile(
+    r"^(?:ngày\s+phê\s+duyệt|biên\s+soạn\s+và\s+cập\s+nhật|các\s+giảng\s+viên\s+phụ\s+trách|"
+    r"thông\s+tin\s+chung|khác|học\s+phần\s+tiên\s+quyết|học\s+phần\s+học\s+trước|"
+    r"học\s+phần\s+học\s+song\s+hành|thang\s+điểm|tài\s+liệu\s+khác)\s*:?",
+    re.IGNORECASE,
+)
+_ADMIN_ACRONYMS_BLOCKED = frozenset({"chxhcn", "chxhcnvn", "đltdhp", "dltdhp"})
+
+
+def _non_ascii_count(text: str) -> int:
+    return sum(1 for ch in str(text or "") if ord(ch) > 127)
+
+
+def clean_display_term(raw) -> str:
+    """Làm sạch cụm thuật ngữ/đề mục: bỏ ngoặc [ ] thừa, số thứ tự, ngày tháng, chuỗi số,
+    mẫu hành chính (quốc hiệu, cơ quan, căn cứ, nơi nhận...) và cụm cắt cụt giữa câu."""
+    s = unicodedata.normalize("NFC", str(raw or ""))
+    s = s.replace("[", " ").replace("]", " ")
+    if s.count("(") != s.count(")"):
+        s = s.split("(")[0] if s.count("(") > s.count(")") else s.replace(")", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(
+        r"^(?:CHƯƠNG\s+(?:[IVXLCDM]{1,5}|\d+)(?=[\s.:–—-]|$)\s*[-–:.]*\s*|"
+        r"PHẦN\s+(?:[IVXLCDM]{1,5}|\d+)(?=[\s.:–—-]|$)\s*[-–:.]*\s*|"
+        r"PHỤ\s+LỤC(?:\s+(?:[IVXLCDM]{1,5}|\d+|[A-Z]))?(?=[\s.:–—-]|$)\s*[-–:.]*\s*|"
+        r"Điều\s+\d+[.:]?\s*|[IVXLCDM]{1,4}[.)]\s+|\d+(?:\.\d+)*[.)]\s+|[a-zđ][.)]\s+)",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = s.strip(" >–—-.,;:/|")
+    s = re.sub(
+        r"^(?:Tên\s+học\s+phần|Học\s+phần|Ngành\s+đào\s+tạo|Chuyên\s+ngành)\s*:\s*",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip(" >–—-.,;:/|")
+    if not (4 <= len(s) <= 95):
+        return ""
+    if not re.search(r"[A-Za-zÀ-ỹĐđ]", s):
+        return ""
+    if is_administrative_boilerplate(s) or _FORM_META_PREFIX_RE.match(s):
+        return ""
+    if _DATE_LIKE_RE.search(s) or re.search(r"[;…]|\.\.\.", s):
+        return ""
+    alnum = re.sub(r"[^0-9A-Za-zÀ-ỹĐđ]", "", s)
+    if not alnum or (sum(ch.isdigit() for ch in alnum) / len(alnum)) > 0.25:
+        return ""
+    if "/" in s and re.search(r"\d", s):
+        return ""
+    if re.fullmatch(r"[\d.,%\s]+(?:đồng|vnđ|vnd|tín\s+chỉ|ngày|điểm)?", s, re.IGNORECASE):
+        return ""
+    words = s.split()
+    if len(words) < 2 or len(words) > 12:
+        return ""
+    first_w = words[0].lower().strip(".,;:()/")
+    last_w = words[-1].lower().strip(".,;:()/")
+    _BAD_DISPLAY_ENDINGS = _VN_GRAMMAR_STOPWORDS | frozenset({
+        "nhà", "an", "ninh", "phối", "bổ", "tiêu", "hoạt", "lấy", "hàng", "sử", "cộng", "lần",
+        "thực", "xét", "khen", "một", "hai", "ba", "đối",
+    })
+    if first_w in _VN_GRAMMAR_STOPWORDS or last_w in _BAD_DISPLAY_ENDINGS:
+        return ""
+    if s.isupper():
+        s = s.lower()
+        s = s[0].upper() + s[1:]
+    return s
+
+
+def dedupe_display_terms(values) -> list:
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for v in values or []:
+        t = clean_display_term(v)
+        if not t:
+            continue
+        key = _strip_accents_spaces(t).replace(" ", "")
+        if key in seen:
+            idx = seen[key]
+            if _non_ascii_count(t) > _non_ascii_count(out[idx]):
+                out[idx] = t
+            continue
+        seen[key] = len(out)
+        out.append(t)
+    return out
+
+
+def dedupe_display_codes(codes) -> list:
+    """Gộp mã không dấu/có dấu về một bản chuẩn có dấu viết hoa; loại bỏ năm đơn thuần & ngày tháng."""
+    groups: dict[str, str] = {}
+    for c in codes or []:
+        cl = str(c or "").strip().lower()
+        if len(cl) < 3:
+            continue
+        if re.fullmatch(r"20[0-3]\d", cl) or re.match(r"^\d{1,2}/\d{1,4}$", cl):
+            continue
+        if is_administrative_boilerplate(cl):
+            continue
+        key = _strip_accents_spaces(cl).replace(" ", "")
+        if not key or len(key) < 3:
+            continue
+        if key not in groups or _non_ascii_count(cl) > _non_ascii_count(groups[key]):
+            groups[key] = cl
+    ordered = sorted(groups.values(), key=lambda x: (0 if _CODE_RANK_RE.match(x) else 1, x))
+    return [c.upper() for c in ordered]
+
+
+def dedupe_display_acronyms(items) -> list:
+    """Chỉ giữ một dòng 'viết tắt → cụm đầy đủ có dấu' cho mỗi cụm; loại mục rác/hành chính."""
+    best: dict[str, str] = {}
+    order: list[str] = []
+    for item in items or []:
+        s = str(item or "")
+        if "→" not in s:
+            continue
+        k, v = (p.strip() for p in s.split("→", 1))
+        if len(v.split()) < 3 or not (3 <= len(k) <= 6):
+            continue
+        if is_administrative_boilerplate(v) or _strip_accents_spaces(k).replace(" ", "") in _ADMIN_ACRONYMS_BLOCKED:
+            continue
+        vk = clean_display_term(v).lower() or v.lower()
+        if vk not in best:
+            best[vk] = k
+            order.append(vk)
+        elif _non_ascii_count(k) > _non_ascii_count(best[vk]):
+            best[vk] = k
+    return [f"{best[vk]} → {vk}" for vk in order]
+
+
+class CorpusAdaptiveLexicon:
+    """
+    Bộ từ điển tự thích ứng Zero-Touch:
+    - Không chứa bất kỳ từ điển viết tay nào.
+    - Tự động quét kho chunks để trích xuất mục ([Mục: ...]), mã định danh, cụm thuật ngữ,
+      bảng khôi phục dấu tiếng Việt và TỰ SINH TỪ VIẾT TẮT bằng thuật toán ghép chữ cái đầu
+      của các cụm từ nhiều âm tiết xuất hiện trong tài liệu (vd: cntt -> công nghệ thông tin, clc -> chất lượng cao).
+    - Ghi nhận chính xác phần chênh lệch (diff) từ vựng/mã số/từ viết tắt mới học sau mỗi lần nạp.
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.corpus_codes: set[str] = set()
+        self.corpus_titles: list[str] = []
+        self.corpus_sections: set[str] = set()
+        self.corpus_phrases: set[str] = set()
+        self.structural_phrases: set[str] = set()
+        self.corpus_unigrams: set[str] = set()
+        self.corpus_idf: dict[str, float] = {}
+        self.distinctive_unigrams: set[str] = set()
+        self.auto_acronyms: dict[str, str] = {}
+        self.unaccented_to_accented: dict[str, str] = {}
+        self.acronym_display: dict[str, str] = {}
+        self.display_codes: list[str] = []
+        self.display_terms: list[str] = []
+        self.doc_catalog: list[dict] = []
+        self._catalog_by_source: dict[str, dict] = {}
+        self.last_diff: dict = {
+            "new_codes": [],
+            "new_acronyms": [],
+            "new_sections": [],
+            "new_terms": [],
+        }
+        self.total_chunks: int = 0
+        self.version: int = 0
+        self._loaded: bool = False
+
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._loaded
+
+    def ensure_loaded(self, vector_db=None) -> "CorpusAdaptiveLexicon":
+        with self._lock:
+            if not self._loaded:
+                self.refresh_from_vector_db(vector_db=vector_db)
+        return self
+
+    @staticmethod
+    def _extract_phrases_with_counts(texts: list[str]) -> tuple[dict[str, int], set[str]]:
+        phrase_counts: dict[str, int] = {}
+        uppercase_tokens_in_corpus: set[str] = set()
+        vn_word_re = re.compile(r"^[a-zà-ỹđ]{2,}$")
+
+        for raw_t in texts:
+            if not raw_t:
+                continue
+            norm_orig = unicodedata.normalize("NFC", raw_t)
+            for up_tok in re.findall(r"\b[A-ZĐ]{2,7}\b", norm_orig):
+                uppercase_tokens_in_corpus.add(up_tok.lower())
+            for suf_tok in re.findall(r"_([A-ZĐ]{2,6})\b", norm_orig):
+                uppercase_tokens_in_corpus.add(suf_tok.lower())
+
+            # Bỏ phần nhãn [Tài liệu: ...] ở đầu dòng để không đếm lặp tên file
+            stripped = re.sub(r"\[Tài liệu:[^\]]+\]", " ", norm_orig)
+            low = re.sub(r"\s+", " ", stripped.lower()).strip()
+
+            for hyph in re.findall(r"[a-zà-ỹđ0-9]+-[a-zà-ỹđ0-9]+(?:-[a-zà-ỹđ0-9]+)*", low):
+                if len(hyph) >= 4:
+                    phrase_counts[hyph] = phrase_counts.get(hyph, 0) + 1
+
+            for clause in re.split(r"[\n\r.;:!?()\[\]|,>]+", low):
+                words = re.findall(r"[a-zà-ỹđ0-9]+", clause)
+                if len(words) < 2:
+                    continue
+                for n in (2, 3, 4, 5):
+                    if len(words) < n:
+                        continue
+                    for i in range(len(words) - n + 1):
+                        gram = words[i:i + n]
+                        if gram[0] in _VN_GRAMMAR_STOPWORDS or gram[-1] in _VN_GRAMMAR_STOPWORDS:
+                            continue
+                        if not all(vn_word_re.match(w) for w in gram):
+                            continue
+                        cand = " ".join(gram)
+                        if len(cand) >= 6:
+                            phrase_counts[cand] = phrase_counts.get(cand, 0) + 1
+        return phrase_counts, uppercase_tokens_in_corpus
+
+    @staticmethod
+    def _build_unaccented_lookup(phrase_counts: dict[str, int], structural_phrases: set[str]) -> dict[str, str]:
+        """Bảng khôi phục dấu nội bộ (chỉ dùng ở backend để hỗ trợ sinh viên gõ thiếu dấu, KHÔNG hiển thị ra giao diện)."""
+        unacc_map: dict[str, tuple[float, str]] = {}
+        for phrase, cnt in phrase_counts.items():
+            is_struct = phrase in structural_phrases
+            if cnt < 2 and not is_struct:
+                continue
+            words = phrase.split()
+            if not (2 <= len(words) <= 5):
+                continue
+            unacc = _strip_accents_spaces(phrase)
+            if unacc and unacc != phrase and len(unacc) >= 7:
+                sc_u = cnt + (5.0 if is_struct else 0.0) + len(words) * 1.5
+                if unacc not in unacc_map or sc_u > unacc_map[unacc][0]:
+                    unacc_map[unacc] = (sc_u, phrase)
+        return {k: v[1] for k, v in unacc_map.items()}
+
+    @staticmethod
+    def _build_acronyms(
+        candidates: list[tuple[str, float]],
+        phrase_counts: dict[str, int],
+        has_quality_phrase: bool,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """
+        Tự sinh từ viết tắt CHỈ từ: tên Ngành/Học phần trong cột bảng, tiêu đề Đề mục ([Mục: ...]), tên văn bản
+        và cụm danh từ riêng (>= 3 âm tiết). Không cắt n-gram giữa câu.
+        Trả về (acronym_display {khóa có dấu: cụm đầy đủ}, acronym_all {gồm cả khóa không dấu để tra cứu}).
+        """
+        best_for_acr: dict[str, tuple[float, str]] = {}
+        for raw_phrase, base_score in candidates:
+            phrase_orig = re.sub(r"\s+", " ", raw_phrase).strip()
+            words_orig = phrase_orig.split()
+            if not (3 <= len(words_orig) <= 6):
+                continue
+            phrase = phrase_orig.lower()
+            words = phrase.split()
+            if any(re.search(r"\d", w) for w in words):
+                continue
+            if any(not re.fullmatch(r"[a-zà-ỹđ]+", w) for w in words):
+                continue
+            if words[0] in _VN_GRAMMAR_STOPWORDS or words[-1] in _VN_GRAMMAR_STOPWORDS:
+                continue
+            first_orig = words_orig[0]
+            whole_is_upper = phrase_orig.isupper()
+            first_no_vowel = not any(ch in _VN_VOWELS for ch in words[0])
+            first_is_abbr = first_no_vowel or (first_orig.isupper() and len(first_orig) <= 4 and not whole_is_upper)
+            if first_is_abbr:
+                continue  # vd: "QĐ ĐHSPKTVL" -> bỏ qua vì từ đầu đã là viết tắt
+            if is_administrative_boilerplate(phrase_orig):
+                continue
+            if sum(1 for w in words if not any(ch in _VN_VOWELS for ch in w)) > 0:
+                continue
+            raw_ini = "".join(w[0] for w in words)
+            if not (3 <= len(raw_ini) <= 6) or not raw_ini.isalpha():
+                continue
+            ascii_ini = _strip_accents_spaces(raw_ini).replace(" ", "")
+            if ascii_ini in _COMMON_NATURAL_SHORT_WORDS or ascii_ini in _VN_GRAMMAR_STOPWORDS or ascii_ini in _ADMIN_ACRONYMS_BLOCKED:
+                continue
+            score = float(base_score) + min(phrase_counts.get(phrase, 0), 10) - len(words) * 0.5
+            prev = best_for_acr.get(raw_ini)
+            if prev is None or score > prev[0]:
+                best_for_acr[raw_ini] = (score, phrase)
+
+        # Ngoại lệ được chỉ định: clc -> chất lượng cao (khi tài liệu có nhắc đến chương trình chất lượng cao)
+        if has_quality_phrase:
+            best_for_acr["clc"] = (999.0, "chất lượng cao")
+
+        # Khử trùng lặp theo cụm đích đầy đủ (ưu tiên viết tắt có dấu chuẩn)
+        ranked = sorted(best_for_acr.items(), key=lambda kv: kv[1][0], reverse=True)
+        acronym_display: dict[str, str] = {}
+        seen_targets: set[str] = set()
+        for k, (_sc, v) in ranked:
+            if v in seen_targets:
+                continue
+            seen_targets.add(v)
+            acronym_display[k] = v
+
+        acronym_all: dict[str, str] = dict(acronym_display)
+        for k, v in acronym_display.items():
+            ascii_k = _strip_accents_spaces(k).replace(" ", "")
+            if ascii_k and ascii_k != k and ascii_k not in acronym_all:
+                acronym_all[ascii_k] = v
+        return acronym_display, acronym_all
+
+    def refresh_from_vector_db(self, vector_db=None) -> dict:
+        vdb = vector_db or get_vector_db()
+        try:
+            data = vdb.get(include=["documents", "metadatas"])
+        except Exception as exc:
+            print(f"[LEXICON WARN] Không thể đọc chroma_db: {exc}")
+            return self.last_diff
+
+        raw_docs = data.get("documents", []) or []
+        raw_metas = data.get("metadatas", []) or []
+        total_chunks = len(raw_docs)
+
+        codes: set[str] = set()
+        titles_seen: set[str] = set()
+        titles_list: list[str] = []
+        sections_set: set[str] = set()
+        structural_texts: list[str] = []
+        unigram_df: dict[str, int] = {}
+        source_acc: dict[str, dict] = {}
+        departments = load_departments_config()
+
+        entity_values: list[str] = []
+        heading_values: list[str] = []
+        title_values: list[str] = []
+        proper_noun_counts: dict[str, int] = {}
+        has_quality_phrase = False
+
+        for raw_text, raw_meta in zip(raw_docs, raw_metas):
+            text_str = unicodedata.normalize("NFC", str(raw_text or ""))
+            meta = dict(raw_meta or {})
+            src = str(meta.get("source", "") or "unknown").strip()
+            title = unicodedata.normalize("NFC", str(meta.get("title", "") or "").strip())
+            doc_code = unicodedata.normalize("NFC", str(meta.get("doc_code", "") or "").strip())
+            sec_meta = unicodedata.normalize("NFC", str(meta.get("section", "") or "").strip())
+            dept_key = str(meta.get("dept_key", "") or "").strip().lower()
+
+            if not dept_key and src != "unknown":
+                try:
+                    dept_key, _ = match_department_for_file(src, departments, content_preview=text_str[:1200])
+                except Exception:
+                    dept_key = "dao_tao"
+            src_base = os.path.splitext(src)[0].replace("_", " ")
+            combined_meta_text = f"{title} {doc_code} {sec_meta} {src_base}".strip()
+            structural_texts.append(combined_meta_text)
+
+            if sec_meta and sec_meta != "Thông tin chung":
+                sections_set.add(sec_meta)
+                heading_values.append(sec_meta.split(">")[-1])
+            for m_sec in re.finditer(r"\[Mục:\s*([^\]]+)\]", text_str):
+                s_val = m_sec.group(1).strip()
+                if s_val and s_val != "Thông tin chung":
+                    sections_set.add(s_val)
+                    structural_texts.append(s_val)
+                    heading_values.append(s_val.split(">")[-1])
+
+            if title:
+                title_values.append(title)
+
+            # Giá trị thực thể trong cột bảng: Ngành đào tạo / Chuyên ngành / Tên học phần / Môn học ...
+            for m_kv in _ENTITY_COLUMN_RE.finditer(text_str):
+                label = m_kv.group(1).strip().lower()
+                if label.startswith(("mã", "ma ", "số", "so ")):
+                    continue
+                entity_values.append(m_kv.group(2).strip())
+            for m_kv in re.finditer(r"(?:Ngành(?:\s+đào\s+tạo)?|Chuyên\s+ngành|Học\s+phần|Chương\s+trình)\s*:\s*([^|\n]{3,75})", text_str, flags=re.IGNORECASE):
+                structural_texts.append(m_kv.group(1).strip())
+
+            body_for_nouns = re.sub(r"\[(?:Tài liệu|Mục):[^\]]*\]", " ", text_str)
+            for m_pn in _PROPER_NOUN_RE.finditer(body_for_nouns):
+                pn = re.sub(r"\s+", " ", m_pn.group(0)).strip()
+                proper_noun_counts[pn] = proper_noun_counts.get(pn, 0) + 1
+            if not has_quality_phrase and "chất lượng cao" in text_str.lower():
+                has_quality_phrase = True
+
+            low_all = f"{combined_meta_text}\n{text_str}".lower()
+            for pat in (
+                r"\b\d{7}(?:_[a-z0-9]{1,6})?\b",
+                r"\b[a-z]{1,5}\d{2,6}[a-z0-9_]{0,6}\b",
+                r"\b(?:[a-z]{1,4}(?:-[a-z0-9]{1,8}){1,3}|\d{1,4}/[a-zđ]{2,10}(?:-[a-z0-9đ]+)*)\b",
+            ):
+                for mc in re.findall(pat, low_all):
+                    if len(mc) >= 3:
+                        codes.add(mc)
+
+            t_low = re.sub(r"\s+", " ", title.lower()).strip()
+            if t_low and len(t_low) >= 4 and t_low not in titles_seen:
+                titles_seen.add(t_low)
+                titles_list.append(t_low)
+
+            body_no_prefix = re.sub(r"^\[Tài liệu:[^\]]+\]\s*(?:\[Mục:[^\]]+\])?\s*", "", text_str)
+            chunk_u = {
+                tok for tok in tokenize_vietnamese_for_bm25(body_no_prefix or text_str, include_bigrams=False, auto_acronyms={})
+                if len(tok) >= 2 and "_" not in tok
+            }
+            for u in chunk_u:
+                unigram_df[u] = unigram_df.get(u, 0) + 1
+
+            acc = source_acc.setdefault(src, {
+                "source": src,
+                "title": title or src_base,
+                "doc_code": doc_code,
+                "dept_key": dept_key or "dao_tao",
+                "folder": str(meta.get("folder", "") or ""),
+                "codes": set(),
+                "sections": [],
+                "sections_seen": set(),
+                "headings": [],
+                "headings_seen": set(),
+                "columns": [],
+                "columns_seen": set(),
+                "entities": [],
+                "entities_seen": set(),
+                "chunks_count": 0,
+            })
+            acc["chunks_count"] += 1
+            if title and len(title) > len(acc["title"]):
+                acc["title"] = title
+            if sec_meta and sec_meta != "Thông tin chung" and sec_meta.lower() not in acc["sections_seen"]:
+                acc["sections_seen"].add(sec_meta.lower())
+                acc["sections"].append(sec_meta)
+                if len(acc["headings"]) < 14:
+                    acc["headings"].append(sec_meta)
+
+            for m_col in re.finditer(r"(?:\]|\|)\s*([^|:\n\[\]]{2,42})\s*:", text_str):
+                c_lbl = m_col.group(1).strip()
+                c_low = c_lbl.lower()
+                if c_low not in ("tài liệu", "mục", "tt", "stt") and c_low not in acc["columns_seen"] and len(acc["columns"]) < 12:
+                    acc["columns_seen"].add(c_low)
+                    acc["columns"].append(c_lbl)
+
+            for m_ent in re.finditer(r"(?:Ngành đào tạo|Ngành|Tên học phần)\s*:\s*([^|\n(]{4,60})", text_str, flags=re.IGNORECASE):
+                ent = re.sub(r"\s+", " ", m_ent.group(1)).strip(" -.,;:")
+                if ent and ent.lower() not in acc["entities_seen"] and len(acc["entities"]) < 12:
+                    acc["entities_seen"].add(ent.lower())
+                    acc["entities"].append(ent)
+
+            for mc in re.findall(r"\b(?:[a-z]{2,5}\d{2,6}|\d{7}(?:_[a-z0-9]{1,5})?)\b", low_all):
+                acc["codes"].add(mc)
+
+        structural_counts, struct_upper = self._extract_phrases_with_counts(structural_texts)
+        all_counts, body_upper = self._extract_phrases_with_counts(raw_docs + structural_texts)
+        structural_phrase_set = set(structural_counts.keys())
+        phrase_set = {p for p, c in all_counts.items() if c >= 1}
+        unacc_lookup = self._build_unaccented_lookup(all_counts, structural_phrase_set)
+
+        # ----- Ứng viên tự sinh từ viết tắt: Ngành/Học phần (cột bảng) > Đề mục > Tên văn bản > Danh từ riêng -----
+        upper_all = struct_upper | body_upper
+        acr_candidates: list[tuple[str, float]] = []
+        seen_cand: set[str] = set()
+
+        def _push_candidate(raw_val: str, base: float, require_in_corpus_upper: bool = True) -> None:
+            cleaned = clean_display_term(raw_val)
+            if not cleaned:
+                return
+            k = cleaned.lower()
+            words_clean = k.split()
+            if 3 <= len(words_clean) <= 6 and require_in_corpus_upper:
+                ini = "".join(w[0] for w in words_clean)
+                ini_ascii = _strip_accents_spaces(ini).replace(" ", "")
+                if ini not in upper_all and ini_ascii not in upper_all:
+                    return
+            if k not in seen_cand:
+                seen_cand.add(k)
+                acr_candidates.append((cleaned, base))
+            # Nếu tên ngành bắt đầu bằng "Công nghệ kỹ thuật <Tên>" (>= 5 từ), thêm cả "<Kỹ thuật Tên>" (vd ktôt -> kỹ thuật ô tô)
+            if not require_in_corpus_upper and k.startswith("công nghệ kỹ thuật ") and len(cleaned.split()) >= 5:
+                tail = cleaned[len("công nghệ kỹ thuật "):].strip()
+                sub_major = f"Kỹ thuật {tail}".strip()
+                sk = sub_major.lower()
+                if sk not in seen_cand and 3 <= len(sub_major.split()) <= 6:
+                    seen_cand.add(sk)
+                    acr_candidates.append((sub_major, base - 5.0))
+
+        for ev in entity_values:
+            _push_candidate(ev, 100.0, require_in_corpus_upper=False)
+        for hv in heading_values:
+            _push_candidate(hv, 60.0, require_in_corpus_upper=True)
+        for tv in title_values:
+            _push_candidate(tv, 50.0, require_in_corpus_upper=True)
+        for pn, cnt in proper_noun_counts.items():
+            if cnt < 2 or is_administrative_boilerplate(pn):
+                continue
+            _push_candidate(pn, 40.0 + min(cnt, 10), require_in_corpus_upper=True)
+
+        acronym_display, acronyms_all = self._build_acronyms(acr_candidates, all_counts, has_quality_phrase)
+
+        # ----- Thuật ngữ & Đề mục hiển thị: chỉ cụm nguyên vẹn, đã làm sạch, khử trùng lặp -----
+        terms_display = dedupe_display_terms(entity_values + heading_values + title_values)
+
+        n_docs = max(total_chunks, 1)
+        corpus_idf: dict[str, float] = {}
+        distinctive: set[str] = set()
+        for u, df in unigram_df.items():
+            idf_val = max(0.25, math.log((n_docs - df + 0.5) / (df + 0.5)))
+            corpus_idf[u] = idf_val
+            if u in _VN_GRAMMAR_STOPWORDS or u.isdigit():
+                continue
+            if len(u) >= 3 and idf_val >= 1.25:
+                distinctive.add(u)
+        distinctive.update(codes)
+
+        catalog_list = []
+        catalog_by_src = {}
+        for src, acc in source_acc.items():
+            entry = {
+                "source": acc["source"],
+                "title": acc["title"],
+                "doc_code": acc["doc_code"],
+                "dept_key": acc["dept_key"],
+                "folder": acc.get("folder", ""),
+                "codes": sorted(acc["codes"]),
+                "sections": acc["sections"],
+                "headings": acc["headings"],
+                "columns": acc["columns"],
+                "entities": acc["entities"],
+                "chunks_count": acc["chunks_count"],
+            }
+            catalog_list.append(entry)
+            catalog_by_src[src] = entry
+
+        display_codes_new = dedupe_display_codes(codes)
+
+        with self._lock:
+            was_loaded = self._loaded
+            prev_display_codes = set(self.display_codes) if was_loaded else set()
+            prev_display_acr = dict(self.acronym_display) if was_loaded else {}
+            prev_sections = set(self.corpus_sections) if was_loaded else set()
+            prev_terms = {t.lower() for t in self.display_terms} if was_loaded else set()
+
+            new_codes_list = [c for c in display_codes_new if c not in prev_display_codes][:50]
+            new_acr_list = [f"{k} → {v}" for k, v in acronym_display.items() if k not in prev_display_acr][:40]
+            new_sec_list = sorted(
+                {clean_display_term(s.split(">")[-1]) for s in (sections_set - prev_sections)} - {""}
+            )[:25]
+            new_terms_list = [t for t in terms_display if t.lower() not in prev_terms][:50]
+
+            self.corpus_codes = codes
+            self.corpus_titles = titles_list
+            self.corpus_sections = sections_set
+            self.corpus_phrases = phrase_set
+            self.structural_phrases = structural_phrase_set
+            self.corpus_unigrams = set(unigram_df.keys())
+            self.corpus_idf = corpus_idf
+            self.distinctive_unigrams = distinctive
+            self.auto_acronyms = acronyms_all
+            self.acronym_display = acronym_display
+            self.display_codes = display_codes_new
+            self.display_terms = terms_display
+            self.unaccented_to_accented = unacc_lookup
+            self.doc_catalog = catalog_list
+            self._catalog_by_source = catalog_by_src
+            self.total_chunks = total_chunks
+            self.version += 1
+            self._loaded = True
+            self.last_diff = {
+                "new_codes": new_codes_list,
+                "new_acronyms": new_acr_list,
+                "new_sections": new_sec_list,
+                "new_terms": new_terms_list,
+            }
+            return dict(self.last_diff)
+
+    def expand_query_with_learned_lexicon(self, query: str) -> str:
+        """Tự động khôi phục dấu và bung từ viết tắt hai chiều (tự học + hành chính CPHT/MGHP/CS) cho câu truy vấn."""
+        s = unicodedata.normalize("NFC", str(query or "")).strip()
+        if not s:
+            return ""
+        with self._lock:
+            acronyms = {**_ADMIN_ABBR_TO_PHRASE, **(dict(self.auto_acronyms) if self._loaded else {})}
+            unacc_map = dict(self.unaccented_to_accented) if self._loaded else {}
+
+        # 1. Khôi phục dấu cho cụm không dấu dài xuất hiện trong kho ngữ liệu
+        s_low = s.lower()
+        if unacc_map and _strip_accents_spaces(s_low) == re.sub(r"[^a-z0-9\s]+", " ", s_low).strip():
+            # Chỉ khôi phục trên chuỗi gõ không dấu một phần hoặc toàn bộ
+            for unacc_phr in sorted(unacc_map.keys(), key=len, reverse=True):
+                if len(unacc_phr) >= 9 and unacc_phr in s_low:
+                    acc_phr = unacc_map[unacc_phr]
+                    if acc_phr not in s_low:
+                        s = re.sub(rf"(?<!\w){re.escape(unacc_phr)}(?!\w)", acc_phr, s, flags=re.IGNORECASE)
+                        s_low = s.lower()
+
+        # 2. Mở rộng từ viết tắt sang cụm đầy đủ (vd: cpht -> chi phí học tập (CPHT), mghp -> miễn giảm học phí (MGHP), cs -> chính sách (CS))
+        tokens = re.findall(r"[a-zà-ỹđ0-9_]+", s.lower())
+        for tok in set(tokens):
+            if tok in acronyms:
+                full_phrase = acronyms[tok]
+                if full_phrase not in s.lower():
+                    s = re.sub(
+                        rf"(?<!\w){re.escape(tok)}(?!\w)",
+                        f"{full_phrase} ({tok.upper()})",
+                        s,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+
+        # 3. Ánh xạ chiều ngược lại: cụm đầy đủ -> đính kèm từ viết tắt hành chính (CPHT / MGHP / CS) để khớp tiêu đề/văn bản chế độ
+        for rx, abbr_tok, canon_phr in _ADMIN_PHRASE_TO_ABBR:
+            if rx.search(s) and not re.search(rf"(?i)(?<!\w){re.escape(abbr_tok)}(?!\w)", s):
+                s = rx.sub(f"{canon_phr} ({abbr_tok.upper()})", s, count=1)
+        return s
+
+    def analyze_query(self, q_lower: str) -> dict:
+        with self._lock:
+            if not self._loaded:
+                return {
+                    "matched_codes": set(),
+                    "matched_phrases": [],
+                    "matched_structural_phrases": [],
+                    "matched_distinctive": set(),
+                    "matched_title": False,
+                    "anchor_strength": 0.0,
+                }
+            norm_q = re.sub(r"\s+", " ", unicodedata.normalize("NFC", (q_lower or "").lower())).strip()
+            q_toks = set(re.findall(r"[a-zà-ỹđ0-9_-]+", norm_q))
+
+            matched_codes = {
+                c for c in self.corpus_codes
+                if c in q_toks or (("/" in c or "-" in c) and re.search(rf"(?<![\w/]){re.escape(c)}(?![\w/])", norm_q))
+            }
+            matched_title = any(len(t) >= 10 and t in norm_q for t in self.corpus_titles)
+
+            q_counts, _ = self._extract_phrases_with_counts([norm_q])
+            q_phrases = set(q_counts.keys())
+            matched_phrases = sorted((q_phrases & self.corpus_phrases), key=len, reverse=True)
+            matched_struct = sorted((q_phrases & self.structural_phrases), key=len, reverse=True)
+            matched_distinctive = {
+                u for u in (q_toks & self.distinctive_unigrams)
+                if u not in _VN_GRAMMAR_STOPWORDS
+            }
+
+            # Ánh xạ hai chiều CPHT <-> chi phí học tập, MGHP <-> miễn giảm học phí, CS <-> chính sách trong tính điểm cổng đối soát
+            admin_policy_bonus = 0.0
+            catalog_blob = " ".join(
+                f"{e.get('source', '')} {e.get('title', '')}".lower() for e in self.doc_catalog
+            )
+            for rx, abbr_tok, canon_phr in _ADMIN_PHRASE_TO_ABBR:
+                q_has_concept = (abbr_tok in q_toks) or bool(rx.search(norm_q))
+                if not q_has_concept:
+                    continue
+                corpus_has_concept = (
+                    (abbr_tok in self.corpus_unigrams)
+                    or (canon_phr in self.corpus_phrases)
+                    or (abbr_tok in catalog_blob)
+                    or (canon_phr in catalog_blob)
+                )
+                if corpus_has_concept:
+                    admin_policy_bonus += 2.0
+                    if canon_phr not in matched_phrases:
+                        matched_phrases.append(canon_phr)
+
+            anchor_strength = (
+                len(matched_codes) * 3.0
+                + (3.0 if matched_title else 0.0)
+                + min(len(matched_struct), 3) * 2.5
+                + min(len(matched_phrases), 3) * 1.5
+                + min(len(matched_distinctive), 4) * 1.0
+                + min(admin_policy_bonus, 4.0)
+            )
+            return {
+                "matched_codes": matched_codes,
+                "matched_phrases": matched_phrases,
+                "matched_structural_phrases": matched_struct,
+                "matched_distinctive": matched_distinctive,
+                "matched_title": matched_title,
+                "anchor_strength": anchor_strength,
+            }
+
+    def has_domain_match(self, q_lower: str) -> bool:
+        info = self.analyze_query(q_lower)
+        return info["anchor_strength"] >= 1.5 or bool(info["matched_codes"])
+
+    def find_best_doc_for_text(self, text: str) -> dict | None:
+        norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", (text or "").lower())).strip()
+        if not norm:
+            return None
+        with self._lock:
+            best_entry = None
+            best_score = 0.0
+            q_counts, _ = self._extract_phrases_with_counts([norm])
+            q_phrases = set(q_counts.keys())
+            for entry in self.doc_catalog:
+                sc = 0.0
+                for c in entry.get("codes", []):
+                    if re.search(rf"\b{re.escape(c)}\b", norm):
+                        sc += 8.0
+                t_low = str(entry.get("title", "") or "").lower()
+                if t_low and len(t_low) >= 6:
+                    if t_low in norm:
+                        sc += 7.0
+                    else:
+                        t_counts, _ = self._extract_phrases_with_counts([t_low])
+                        sc += len(set(t_counts.keys()) & q_phrases) * 2.5
+                for ent in entry.get("entities", []):
+                    if ent.lower() in norm:
+                        sc += 4.0
+                if sc > best_score:
+                    best_score = sc
+                    best_entry = entry
+            return best_entry if best_score >= 2.0 else None
+
+    def get_snapshot_stats(self) -> dict:
+        with self._lock:
+            acr_list = [f"{k} → {v}" for k, v in self.acronym_display.items()]
+            return {
+                "loaded": self._loaded,
+                "version": self.version,
+                "total_chunks": self.total_chunks,
+                "codes_count": len(self.display_codes),
+                "titles_count": len(self.corpus_titles),
+                "sections_count": len(self.corpus_sections),
+                "phrases_count": len(self.corpus_phrases),
+                "distinctive_count": len(self.distinctive_unigrams),
+                "terms_count": len(self.display_terms),
+                "acronyms_count": len(acr_list),
+                "auto_acronyms_count": len(acr_list),
+                "docs_count": len(self.doc_catalog),
+                "sample_acronyms": acr_list[:40],
+                "sample_codes": list(self.display_codes[:40]),
+                "sample_terms": list(self.display_terms[:40]),
+                "sample_entities": list(self.display_terms[:40]),
+                "last_diff": dict(self.last_diff),
+            }
+
+
+def _is_global_vector_db(vector_db) -> bool:
+    return vector_db is None or vector_db is _GLOBAL_VECTOR_DB
+
+
+def get_corpus_lexicon(vector_db=None) -> CorpusAdaptiveLexicon:
+    global _GLOBAL_CORPUS_LEXICON
+    if _is_global_vector_db(vector_db):
+        if _GLOBAL_CORPUS_LEXICON is None:
+            _GLOBAL_CORPUS_LEXICON = CorpusAdaptiveLexicon()
+        return _GLOBAL_CORPUS_LEXICON.ensure_loaded(get_vector_db())
+    db_id = id(vector_db)
+    lex = _LEXICON_BY_DB_ID.get(db_id)
+    if lex is None:
+        lex = CorpusAdaptiveLexicon()
+        _LEXICON_BY_DB_ID[db_id] = lex
+    return lex.ensure_loaded(vector_db)
+
+
+def _expand_bm25_corpus(raw_docs: list[str], raw_metas: list[dict], departments: dict, auto_acronyms: dict | None = None):
     docs = []
     tokenized_docs = []
     unigram_sets = []
@@ -1634,6 +1415,7 @@ def _expand_bm25_corpus(raw_docs: list[str], raw_metas: list[dict], departments:
     meta_bigram_sets = []
     doc_key_to_idx = {}
     page_map = {}
+    section_map = {}
     df_counts = {}
 
     for text, meta in zip(raw_docs, raw_metas):
@@ -1641,40 +1423,38 @@ def _expand_bm25_corpus(raw_docs: list[str], raw_metas: list[dict], departments:
             continue
         meta_copy = dict(meta or {})
         src_name = os.path.basename(str(meta_copy.get("source", ""))).lower()
-        if src_name in EXCLUDED_SOURCE_FILES or src_name.startswith("nghi_quyet_"):
-            continue
-
         doc = Document(page_content=text, metadata=meta_copy)
         ensure_doc_department_metadata(doc, departments)
         try:
             page_num = int(doc.metadata.get("page", 1))
         except Exception:
             page_num = 1
+        sec_str = str(doc.metadata.get("section", "") or "").strip()
 
         idx = len(docs)
         docs.append(doc)
 
-        tokens = tokenize_vietnamese_for_bm25(text, include_bigrams=True)
+        tokens = tokenize_vietnamese_for_bm25(text, include_bigrams=True, auto_acronyms=auto_acronyms)
         tokenized_docs.append(tokens)
 
-        u_set = set(tokenize_vietnamese_for_bm25(text, include_bigrams=False))
+        u_set = set(tokenize_vietnamese_for_bm25(text, include_bigrams=False, auto_acronyms=auto_acronyms))
         unigram_sets.append(u_set)
-        # Khi tính df_counts cho IDF, bỏ dòng tiền tố [Tài liệu: ...] lặp trên mọi chunk của cùng 1 file
-        # để các từ khóa tiêu đề tài liệu/môn học giữ nguyên trọng số IDF cao.
-        body_without_prefix = re.sub(r"^\[(?:Tài liệu|Đề cương học phần):[^\n]+\]\n?", "", text.strip())
-        df_u_set = set(tokenize_vietnamese_for_bm25(body_without_prefix or text, include_bigrams=False))
+
+        body_without_prefix = re.sub(r"^\[Tài liệu:[^\]]+\]\s*", "", text.strip())
+        df_u_set = set(tokenize_vietnamese_for_bm25(body_without_prefix or text, include_bigrams=False, auto_acronyms=auto_acronyms))
         for u in df_u_set:
             df_counts[u] = df_counts.get(u, 0) + 1
 
         src_base = os.path.splitext(src_name)[0].replace("_", " ")
-        meta_str = f"{doc.metadata.get('title', '')} {doc.metadata.get('doc_code', '')} {src_base}"
-        meta_all = set(tokenize_vietnamese_for_bm25(meta_str, include_bigrams=True))
+        meta_str = f"{doc.metadata.get('title', '')} {doc.metadata.get('doc_code', '')} {sec_str} {src_base}"
+        meta_all = set(tokenize_vietnamese_for_bm25(meta_str, include_bigrams=True, auto_acronyms=auto_acronyms))
         meta_unigram_sets.append({t for t in meta_all if "_" not in t})
         meta_bigram_sets.append({t for t in meta_all if "_" in t})
 
         doc_key = (src_name, page_num, text.strip())
         doc_key_to_idx.setdefault(doc_key, idx)
         page_map.setdefault((src_name, page_num), []).append(idx)
+        section_map.setdefault((src_name, sec_str), []).append(idx)
 
     total_docs = max(len(docs), 1)
     raw_idf = {}
@@ -1692,445 +1472,412 @@ def _expand_bm25_corpus(raw_docs: list[str], raw_metas: list[dict], departments:
         "bm25": bm25,
         "raw_idf": raw_idf,
         "page_map": page_map,
+        "section_map": section_map,
         "doc_key_to_idx": doc_key_to_idx,
         "total_docs": total_docs,
     }
 
 
-_LEXICON_STOPWORDS = _BM25_STOPWORDS | frozenset({
-    "quy", "định", "chế", "trường", "đại", "vĩnh", "long", "sư", "phạm", "kỹ", "thuật",
-    "sinh", "viên", "giảng", "chương", "trình", "đào", "tạo", "chính", "ban", "hành",
-    "kèm", "theo", "quyết", "thông", "tư", "nghị", "trang", "mục", "khoản", "điều",
-    "phần", "bảng", "phụ", "lục", "biểu", "mẫu", "năm", "tháng", "ngày", "hiện",
-    "tại", "nay", "mức", "số", "tỷ", "lệ", "đơn", "vị", "công", "tác", "thực", "tập",
-    "hoạt", "động", "nội", "dung", "đối", "tượng", "hướng", "dẫn", "văn", "bản",
-    "tài", "liệu", "người", "cấp", "xét", "duyệt", "nhà", "một", "hai", "ba", "bốn",
-    "sáu", "bảy", "tám", "chín", "mười", "đồng", "tiền", "tín", "chỉ", "điểm", "môn",
-    "lớp", "khóa", "ngành", "hệ", "bộ", "phòng", "khoa", "gồm", "trở", "tối", "đa",
-    "thiểu", "loại", "khác", "cách", "thế", "sao", "nào", "đâu", "mấy", "ai", "gì", "học",
-    "sử", "dụng", "dùng", "cài", "đặt", "những", "công", "cụ", "thư", "viện",
-    "tính", "giải", "viết", "đoạn", "phương", "trời", "hôm", "thời", "tiết", "giá",
-    "bao", "chất", "lượng", "yêu", "cầu", "mục", "tiêu", "hoàn", "thành", "tham", "gia",
-    "bắt", "buộc", "cần", "thiết", "đầy", "đủ", "liên", "quan", "nhưng", "tuy", "vẫn",
-})
-
-_PHRASE_EDGE_STOPWORDS = frozenset({
-    "và", "của", "các", "cho", "với", "trong", "là", "có", "khi", "nếu", "thì", "được",
-    "không", "tại", "theo", "từ", "đến", "này", "đó", "kia", "những", "một", "mỗi",
-    "mọi", "về", "như", "hoặc", "hay", "bởi", "qua", "vào", "ra", "lên", "xuống",
-    "lại", "nữa", "cũng", "đều", "phải", "cần", "nên", "gì", "nào", "đâu", "mấy",
-    "ai", "sao", "thế", "bằng", "trên", "dưới", "sau", "trước", "giữa", "vì", "để",
-    "rằng", "sẽ", "đã", "đang", "bị", "do", "gồm", "tất", "cả", "còn", "hỏi", "xin",
-})
-
-
-class CorpusAdaptiveLexicon:
-    """
-    Bộ từ điển thích ứng tự động trích xuất từ kho dữ liệu vector thực tế (chroma_db):
-    tự nhận diện mã học phần, số hiệu văn bản, tiêu đề, cụm thuật ngữ, độ hiếm IDF và
-    danh mục chủ đề từng tài liệu để mở/đóng cổng từ chối & sinh gợi ý động không cần sửa code.
-    """
-
-    def __init__(self):
-        self._lock = threading.RLock()
-        self.corpus_codes: set[str] = set()
-        self.corpus_titles: list[str] = []
-        self.corpus_phrases: set[str] = set()
-        self.structural_phrases: set[str] = set()
-        self.structural_text_blobs: list[str] = []
-        self.corpus_unigrams: set[str] = set()
-        self.corpus_idf: dict[str, float] = {}
-        self.distinctive_unigrams: set[str] = set()
-        self.doc_catalog: list[dict] = []
-        self._catalog_by_source: dict[str, dict] = {}
-        self.total_chunks: int = 0
-        self.version: int = 0
-        self._loaded: bool = False
-
-    def is_loaded(self) -> bool:
-        with self._lock:
-            return self._loaded
-
-    def ensure_loaded(self, vector_db=None) -> "CorpusAdaptiveLexicon":
-        with self._lock:
-            if not self._loaded:
-                self.refresh_from_vector_db(vector_db=vector_db)
-        return self
-
-    @staticmethod
-    def _clean_heading_candidate(raw_h: str) -> str:
-        s = unicodedata.normalize("NFC", str(raw_h or ""))
-        s = re.sub(r"\s+", " ", s).strip(" .,:;-–—•*#|[]()")
-        s = re.sub(r"^(?:Điều\s+\d+|CHƯƠNG\s+[IVX\d]+|[IVX]+\.|[0-9]+\.)[.:]?\s*", "", s, flags=re.IGNORECASE)
-        s = s.strip(" .,:;-–—•*#|[]()")
-        if len(s) < 6 or len(s) > 78:
-            return ""
-        if re.fullmatch(r"[\d\s.,/-]+", s) or "http" in s.lower() or "|" in s:
-            return ""
-        return s
-
-    @staticmethod
-    def _extract_phrases_from_text(text: str) -> set[str]:
-        phrases: set[str] = set()
-        if not text:
-            return phrases
-        norm = unicodedata.normalize("NFC", text).lower()
-        norm = re.sub(r"\s+", " ", norm).strip()
-        # Giữ nguyên cụm từ có dấu gạch nối (vd: mạng nơ-ron, e-learning)
-        for hyph in re.findall(r"[a-zà-ỹđ0-9]+-[a-zà-ỹđ0-9]+(?:-[a-zà-ỹđ0-9]+)*", norm):
-            if len(hyph) >= 4:
-                phrases.add(hyph)
-
-        for clause in re.split(r"[\n\r.;:!?()\[\]|]+", norm):
-            words = re.findall(r"[a-zà-ỹđ0-9-]+", clause)
-            if len(words) < 2:
-                continue
-            for n in (2, 3, 4):
-                if len(words) < n:
-                    continue
-                for i in range(len(words) - n + 1):
-                    gram = words[i:i + n]
-                    if gram[0] in _PHRASE_EDGE_STOPWORDS or gram[-1] in _PHRASE_EDGE_STOPWORDS:
-                        continue
-                    if all(w in _LEXICON_STOPWORDS or w.isdigit() for w in gram):
-                        continue
-                    if not any(len(w) >= 2 and re.search(r"[a-zà-ỹđ]", w) for w in gram):
-                        continue
-                    cand = " ".join(gram)
-                    if len(cand) >= 6:
-                        phrases.add(cand)
-        return phrases
-
-    def refresh_from_vector_db(self, vector_db=None) -> "CorpusAdaptiveLexicon":
-        vdb = vector_db or get_vector_db()
-        try:
-            data = vdb.get(include=["documents", "metadatas"])
-        except Exception as exc:
-            print(f"[LEXICON WARN] Không thể đọc chroma_db để làm mới từ điển thích ứng: {exc}")
-            return self
-
+def get_bm25_index(vector_db=None):
+    global _GLOBAL_BM25_DATA
+    if _is_global_vector_db(vector_db):
+        if _GLOBAL_BM25_DATA is not None:
+            return _GLOBAL_BM25_DATA
+        vdb = get_vector_db()
+        lex = get_corpus_lexicon(vdb)
+        data = vdb.get(include=["documents", "metadatas"])
         raw_docs = data.get("documents", []) or []
         raw_metas = data.get("metadatas", []) or []
-        total_chunks = len(raw_docs)
-
-        codes: set[str] = set()
-        titles_seen: set[str] = set()
-        titles_list: list[str] = []
-        meta_terms_set: set[str] = set()
-        unigram_df: dict[str, int] = {}
-        phrase_set: set[str] = set()
-        structural_phrase_set: set[str] = set()
-        structural_blobs: list[str] = []
-        structural_blobs_seen: set[str] = set()
-        source_acc: dict[str, dict] = {}
         departments = load_departments_config()
-
-        for raw_text, raw_meta in zip(raw_docs, raw_metas):
-            text_str = unicodedata.normalize("NFC", str(raw_text or ""))
-            meta = dict(raw_meta or {})
-            src = str(meta.get("source", "") or "unknown").strip()
-            title = unicodedata.normalize("NFC", str(meta.get("title", "") or "").strip())
-            doc_code = unicodedata.normalize("NFC", str(meta.get("doc_code", "") or "").strip())
-            dept_key = str(meta.get("dept_key", "") or "").strip().lower()
-            if not dept_key and src != "unknown":
-                try:
-                    dept_info = match_department_for_file(src, text_str[:1200], departments)
-                    dept_key = str((dept_info or {}).get("dept_key", "") or "").strip().lower()
-                except Exception:
-                    dept_key = ""
-
-            src_base = os.path.splitext(src)[0].replace("_", " ")
-            combined_meta_text = f"{title} {doc_code} {src_base}".strip()
-            combined_all_text = f"{combined_meta_text}\n{text_str}"
-
-            # 1. Trích xuất mã học phần ([A-Z]{2,5}\d{2,6}) & số hiệu quyết định/quy trình
-            for c_code in re.findall(r"\b[a-z]{2,5}\d{2,6}\b", combined_all_text.lower()):
-                codes.add(c_code)
-            for q_code in re.findall(
-                r"\b(?:[a-z]{1,4}(?:-[a-z0-9]{1,8}){1,3}|\d{1,4}/[a-zđ]{2,10}(?:-[a-z0-9đ]+)*)\b",
-                combined_all_text.lower(),
-            ):
-                if len(q_code) >= 4:
-                    codes.add(q_code)
-
-            # 2. Thu thập tiêu đề chuẩn
-            t_low = re.sub(r"\s+", " ", title.lower()).strip()
-            if t_low and len(t_low) >= 6 and t_low not in titles_seen:
-                titles_seen.add(t_low)
-                titles_list.append(t_low)
-
-            # 3. Đếm DF unigram cho bảng IDF động
-            chunk_tokens = tokenize_vietnamese_for_bm25(combined_all_text, include_bigrams=False)
-            chunk_u = {tok for tok in chunk_tokens if len(tok) >= 2 and "_" not in tok}
-            for u in chunk_u:
-                unigram_df[u] = unigram_df.get(u, 0) + 1
-
-            meta_tokens = tokenize_vietnamese_for_bm25(combined_meta_text, include_bigrams=False)
-            for mu in meta_tokens:
-                if len(mu) >= 2 and mu not in _LEXICON_STOPWORDS:
-                    meta_terms_set.add(mu)
-
-            # 4. Trích xuất cụm từ & tiêu đề mục từng tài liệu
-            if combined_meta_text:
-                meta_phrases = self._extract_phrases_from_text(combined_meta_text)
-                phrase_set.update(meta_phrases)
-                structural_phrase_set.update(meta_phrases)
-                meta_low = re.sub(r"\s+", " ", combined_meta_text.lower()).strip()
-                if meta_low and meta_low not in structural_blobs_seen:
-                    structural_blobs_seen.add(meta_low)
-                    structural_blobs.append(meta_low)
-            phrase_set.update(self._extract_phrases_from_text(text_str))
-
-            acc = source_acc.setdefault(src, {
-                "source": src,
-                "title": title or src_base,
-                "doc_code": doc_code,
-                "dept_key": dept_key or "dao_tao",
-                "codes": set(),
-                "headings": [],
-                "headings_seen": set(),
-                "chunk_samples": [],
-            })
-            if title and (not acc["title"] or len(title) > len(acc["title"])):
-                acc["title"] = title
-            if doc_code and not acc["doc_code"]:
-                acc["doc_code"] = doc_code
-            if dept_key:
-                acc["dept_key"] = dept_key
-            for mc in re.findall(r"\b[a-z]{2,5}\d{2,6}\b", combined_all_text.lower()):
-                acc["codes"].add(mc)
-            if len(acc["chunk_samples"]) < 4:
-                acc["chunk_samples"].append(text_str[:600].lower())
-
-            for pat in (
-                r"(?m)^(?:Điều\s+\d+[.:]\s*|CHƯƠNG\s+[IVX\d]+[.:]?\s*|Mục\s+\d+[.:]\s*|[IVX]+\.\s+)([^\n]{5,80})",
-                r"(?m)^([A-ZÀ-Ỹ][^\n:]{3,55}):",
-            ):
-                for m in re.finditer(pat, text_str):
-                    h_clean = self._clean_heading_candidate(m.group(1))
-                    h_low = h_clean.lower()
-                    if h_clean:
-                        structural_phrase_set.update(self._extract_phrases_from_text(h_clean))
-                        if h_low not in structural_blobs_seen:
-                            structural_blobs_seen.add(h_low)
-                            structural_blobs.append(h_low)
-                    if h_clean and h_low not in acc["headings_seen"] and len(acc["headings"]) < 14:
-                        acc["headings_seen"].add(h_low)
-                        acc["headings"].append(h_clean)
-
-        n_docs = max(total_chunks, 1)
-        corpus_idf: dict[str, float] = {}
-        distinctive: set[str] = set()
-        for u, df in unigram_df.items():
-            idf_val = max(0.25, math.log((n_docs - df + 0.5) / (df + 0.5)))
-            corpus_idf[u] = idf_val
-            if u in _LEXICON_STOPWORDS or u.isdigit():
-                continue
-            if (len(u) >= 3 and idf_val >= 1.45) or (u in meta_terms_set and len(u) >= 3) or (u in codes):
-                distinctive.add(u)
-
-        distinctive.update(codes)
-
-        catalog_list: list[dict] = []
-        catalog_by_src: dict[str, dict] = {}
-        for src, acc in source_acc.items():
-            entry = {
-                "source": acc["source"],
-                "title": acc["title"],
-                "doc_code": acc["doc_code"],
-                "dept_key": acc["dept_key"],
-                "codes": sorted(acc["codes"]),
-                "headings": acc["headings"],
-                "sample_text": " ".join(acc["chunk_samples"]),
-            }
-            catalog_list.append(entry)
-            catalog_by_src[src] = entry
-
-        with self._lock:
-            self.corpus_codes = codes
-            self.corpus_titles = titles_list
-            self.corpus_phrases = phrase_set
-            self.structural_phrases = structural_phrase_set
-            self.structural_text_blobs = structural_blobs
-            self.corpus_unigrams = set(unigram_df.keys())
-            self.corpus_idf = corpus_idf
-            self.distinctive_unigrams = distinctive
-            self.doc_catalog = catalog_list
-            self._catalog_by_source = catalog_by_src
-            self.total_chunks = total_chunks
-            self.version += 1
-            self._loaded = True
-        return self
-
-    def analyze_query(self, q_lower: str) -> dict:
-        with self._lock:
-            if not self._loaded:
-                return {
-                    "matched_codes": set(),
-                    "matched_phrases": [],
-                    "matched_distinctive": set(),
-                    "matched_title": False,
-                    "anchor_strength": 0.0,
-                }
-            norm_q = re.sub(r"\s+", " ", unicodedata.normalize("NFC", (q_lower or "").lower())).strip()
-            q_toks = set(re.findall(r"[a-zà-ỹđ0-9-]+", norm_q))
-
-            matched_codes = {
-                c for c in self.corpus_codes
-                if c in q_toks or (("/" in c or "-" in c) and re.search(rf"(?<![\w/]){re.escape(c)}(?![\w/])", norm_q))
-            }
-            matched_title = any(
-                len(t) >= 12 and t in norm_q for t in self.corpus_titles
-            )
-            q_phrases = self._extract_phrases_from_text(norm_q)
-            matched_phrases = sorted(
-                (p for p in (q_phrases & self.corpus_phrases)),
-                key=len,
-                reverse=True,
-            )
-            matched_distinctive = {
-                u for u in (q_toks & self.distinctive_unigrams)
-                if u not in _LEXICON_STOPWORDS
-            }
-            anchor_strength = (
-                len(matched_codes) * 3.0
-                + (3.0 if matched_title else 0.0)
-                + min(len(matched_phrases), 3) * 2.0
-                + min(len(matched_distinctive), 4) * 1.25
-            )
-            return {
-                "matched_codes": matched_codes,
-                "matched_phrases": matched_phrases,
-                "matched_distinctive": matched_distinctive,
-                "matched_title": matched_title,
-                "anchor_strength": anchor_strength,
-            }
-
-    def has_explicit_code_or_title_anchor(self, q_lower: str) -> bool:
-        info = self.analyze_query(q_lower)
-        return bool(info["matched_codes"] or info["matched_title"])
-
-    def unlocks_conditional_oos(self, q_lower: str) -> bool:
-        info = self.analyze_query(q_lower)
-        if info["matched_codes"] or info["matched_title"]:
-            return True
-        norm_q = re.sub(r"\s+", " ", unicodedata.normalize("NFC", (q_lower or "").lower())).strip()
-        triggered = [pat for pat in _CONDITIONAL_INSTITUTIONAL_OOS_PATTERNS if pat in norm_q]
-        with self._lock:
-            blobs = list(self.structural_text_blobs)
-        if triggered:
-            return any(any(pat in b for b in blobs) for pat in triggered)
-        return any(any(phr in b for b in blobs) for phr in info["matched_phrases"])
-
-    def has_domain_match(self, q_lower: str) -> bool:
-        info = self.analyze_query(q_lower)
-        return info["anchor_strength"] >= 1.5
-
-    def find_best_doc_for_text(self, text: str) -> dict | None:
-        norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", (text or "").lower())).strip()
-        if not norm:
-            return None
-        with self._lock:
-            best_entry = None
-            best_score = 0.0
-            q_phrases = self._extract_phrases_from_text(norm)
-            for entry in self.doc_catalog:
-                sc = 0.0
-                for c in entry.get("codes", []):
-                    if re.search(rf"\b{re.escape(c)}\b", norm):
-                        sc += 8.0
-                t_low = str(entry.get("title", "") or "").lower()
-                if t_low and len(t_low) >= 8:
-                    if t_low in norm:
-                        sc += 7.0
-                    else:
-                        t_phrases = self._extract_phrases_from_text(t_low)
-                        sc += len(t_phrases & q_phrases) * 2.5
-                for h in entry.get("headings", []):
-                    if h.lower() in norm:
-                        sc += 2.0
-                if sc > best_score:
-                    best_score = sc
-                    best_entry = entry
-            return best_entry if best_score >= 2.0 else None
-
-    def get_snapshot_stats(self) -> dict:
-        with self._lock:
-            return {
-                "loaded": self._loaded,
-                "version": self.version,
-                "total_chunks": self.total_chunks,
-                "codes_count": len(self.corpus_codes),
-                "titles_count": len(self.corpus_titles),
-                "phrases_count": len(self.corpus_phrases),
-                "distinctive_count": len(self.distinctive_unigrams),
-                "docs_count": len(self.doc_catalog),
-            }
-
-
-def _is_global_vector_db(vector_db) -> bool:
-    return vector_db is None or vector_db is _GLOBAL_VECTOR_DB
-
-
-def get_corpus_lexicon(vector_db=None) -> CorpusAdaptiveLexicon:
-    """Trả về CorpusAdaptiveLexicon gắn với vector_db toàn cục hoặc sandbox cô lập."""
-    global _GLOBAL_CORPUS_LEXICON
-    if _is_global_vector_db(vector_db):
-        if _GLOBAL_CORPUS_LEXICON is None:
-            _GLOBAL_CORPUS_LEXICON = CorpusAdaptiveLexicon()
-        return _GLOBAL_CORPUS_LEXICON.ensure_loaded(get_vector_db())
+        _GLOBAL_BM25_DATA = _expand_bm25_corpus(raw_docs, raw_metas, departments, auto_acronyms=lex.auto_acronyms)
+        return _GLOBAL_BM25_DATA
 
     db_id = id(vector_db)
-    lex = _LEXICON_BY_DB_ID.get(db_id)
-    if lex is None:
-        lex = CorpusAdaptiveLexicon()
-        _LEXICON_BY_DB_ID[db_id] = lex
-    return lex.ensure_loaded(vector_db)
+    cached = _BM25_BY_DB_ID.get(db_id)
+    if cached is not None:
+        return cached
+    lex = get_corpus_lexicon(vector_db)
+    data = vector_db.get(include=["documents", "metadatas"])
+    raw_docs = data.get("documents", []) or []
+    raw_metas = data.get("metadatas", []) or []
+    departments = load_departments_config()
+    bm25_built = _expand_bm25_corpus(raw_docs, raw_metas, departments, auto_acronyms=lex.auto_acronyms)
+    _BM25_BY_DB_ID[db_id] = bm25_built
+    return bm25_built
 
 
-def _shorten_doc_topic(title: str, max_len: int = 38) -> str:
+def _on_kb_changed(vector_db, sync_result: dict) -> dict:
+    """Làm mới Lexicon trước rồi dựng lại BM25 với từ viết tắt mới học và xóa sạch SemanticAnswerCache."""
+    global _GLOBAL_BM25_DATA
+    if _GLOBAL_SEMANTIC_CACHE is not None:
+        try:
+            _GLOBAL_SEMANTIC_CACHE.clear()
+        except Exception:
+            pass
+    with _QUERY_VEC_LOCK:
+        _QUERY_VEC_CACHE.clear()
+
+    if _is_global_vector_db(vector_db):
+        vdb = vector_db or get_vector_db()
+        diff = get_corpus_lexicon().refresh_from_vector_db(vdb)
+        _GLOBAL_BM25_DATA = None
+        get_bm25_index()
+        return diff
+    else:
+        db_id = id(vector_db)
+        diff = get_corpus_lexicon(vector_db).refresh_from_vector_db(vector_db)
+        _BM25_BY_DB_ID.pop(db_id, None)
+        get_bm25_index(vector_db)
+        return diff
+
+
+register_kb_change_listener(_on_kb_changed)
+
+
+def get_data_dir_signature(data_dir: str = DATA_PATH) -> tuple:
+    """Chữ ký thư mục data/ quét đệ quy (đường dẫn tương đối + mtime + dung lượng) để phát hiện nạp/xóa/di chuyển tệp."""
+    if not os.path.isdir(data_dir):
+        return ()
+    sig_items = []
+    try:
+        for root, dirs, files in os.walk(data_dir):
+            dirs[:] = [d for d in dirs if not d.startswith((".", "__", "~$"))]
+            for fname in files:
+                if fname.startswith(("~$", ".", "__")):
+                    continue
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in TEMP_SKIP_EXTENSIONS or ext not in SUPPORTED_EXTENSIONS:
+                    continue
+                full_path = os.path.join(root, fname)
+                try:
+                    st_res = os.stat(full_path)
+                except OSError:
+                    continue
+                rel = os.path.relpath(full_path, data_dir).replace("\\", "/")
+                sig_items.append((rel, round(st_res.st_mtime, 2), st_res.st_size))
+    except Exception:
+        return ()
+    sig_items.sort()
+    return tuple(sig_items)
+
+
+def refresh_all_indexes_after_rebuild(vector_db=None) -> dict:
+    """Làm mới toàn cục kết nối VectorDB, CorpusAdaptiveLexicon, BM25 và xóa SemanticAnswerCache."""
+    global _GLOBAL_VECTOR_DB, _GLOBAL_BM25_DATA, _LAST_DATA_DIR_SIGNATURE
+    with _AUTO_SYNC_LOCK:
+        if vector_db is not None:
+            _GLOBAL_VECTOR_DB = vector_db
+        else:
+            _GLOBAL_VECTOR_DB = None
+            try:
+                get_vector_db.clear()
+            except Exception:
+                pass
+            _GLOBAL_VECTOR_DB = get_vector_db()
+        if _GLOBAL_CHAIN is not None:
+            _GLOBAL_CHAIN.vector_db = _GLOBAL_VECTOR_DB
+        diff = _on_kb_changed(_GLOBAL_VECTOR_DB, {"changed": True})
+        _LAST_DATA_DIR_SIGNATURE = get_data_dir_signature(DATA_PATH)
+        return diff
+
+
+def auto_sync_knowledge_base(force: bool = False) -> dict:
+    global _LAST_DATA_DIR_SIGNATURE
+    current_sig = get_data_dir_signature(DATA_PATH)
+    if not force and _LAST_DATA_DIR_SIGNATURE == current_sig:
+        return {"changed": False, "added": [], "updated": [], "deleted": []}
+
+    with _AUTO_SYNC_LOCK:
+        current_sig = get_data_dir_signature(DATA_PATH)
+        if not force and _LAST_DATA_DIR_SIGNATURE == current_sig:
+            return {"changed": False, "added": [], "updated": [], "deleted": []}
+        vector_db = get_vector_db()
+        sync_res = sync_knowledge_base_from_data_dir(vector_db=vector_db)
+        if not sync_res.get("skipped"):
+            _LAST_DATA_DIR_SIGNATURE = current_sig
+        if sync_res.get("changed"):
+            print(f"[AUTO-SYNC] Đồng bộ hoàn tất: {sync_res.get('added')} / {sync_res.get('updated')} / {sync_res.get('deleted')}")
+        return sync_res
+
+
+def _jaccard_tokens(a: str, b: str) -> float:
+    ta = set(re.findall(r"[a-z0-9]+", _strip_accents_spaces(a))) - {"la", "bao", "nhieu", "nhu", "the", "nao", "gi", "cua", "theo", "trong"}
+    tb = set(re.findall(r"[a-z0-9]+", _strip_accents_spaces(b))) - {"la", "bao", "nhieu", "nhu", "the", "nao", "gi", "cua", "theo", "trong"}
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(len(ta | tb), 1)
+
+
+_GENERIC_HEADING_TOPICS = frozenset({
+    "phạm vi áp dụng",
+    "đối tượng áp dụng",
+    "phạm vi và đối tượng áp dụng",
+    "phạm vi điều chỉnh và đối tượng áp dụng",
+    "quy định chung",
+    "mục tiêu",
+    "mục tiêu của học phần",
+    "nhiệm vụ của sinh viên",
+    "chuẩn đầu ra của học phần",
+    "phương pháp giảng dạy và học tập",
+    "phương pháp học tập",
+    "phương pháp kiểm tra đánh giá",
+    "thiết bị và tài liệu học tập",
+    "kế hoạch thực hiện",
+    "yêu cầu khác về học phần",
+    "điều kiện tham gia học tập học phần",
+    "tài liệu tham khảo",
+    "sách, giáo trình chính",
+    "sách tham khảo",
+    "nguyên tắc chung",
+    "quyền và nghĩa vụ",
+    "tổ chức thực hiện",
+    "mục đích",
+    "nội dung",
+})
+
+_PROCESS_TOPIC_KWS = (
+    "quy trình", "thủ tục", "hồ sơ", "đăng ký", "hoàn trả", "cấp phát",
+    "thực hiện", "nộp", "xét duyệt", "trình tự", "công nhận", "báo cáo",
+)
+_TABLE_METRIC_KWS = (
+    "học phí", "đơn giá", "chỉ tiêu", "tổ hợp", "ngưỡng điểm", "điểm chuẩn",
+    "học bạ", "mức hỗ trợ", "mức hưởng", "tín chỉ", "chuẩn đầu ra", "thang điểm",
+    "phương pháp kiểm tra", "ngành", "hệ số", "mức 1", "mức 2", "mức 3", "mức 4",
+    "điểm rèn luyện", "ngày ctxh", "trợ cấp", "miễn, giảm", "miễn giảm",
+)
+
+
+def _strip_doc_title_prefix(title: str) -> str:
     s = unicodedata.normalize("NFC", str(title or "")).strip()
     s = re.sub(
-        r"^(?:Quyết định\s+(?:về việc\s+)?ban hành\s+|Thông báo\s+(?:về việc\s+)?|Hướng dẫn\s+|Đề cương chi tiết\s+học phần\s+)",
+        r"^(?:Quyết\s+định\s+(?:về\s+việc\s+)?(?:ban\s+hành\s+)?|Thông\s+báo\s+|Đề\s+cương\s+(?:chi\s+tiết\s+)?(?:học\s+phần\s*)?:?\s*)",
         "",
         s,
         flags=re.IGNORECASE,
-    ).strip()
-    s = re.sub(r"\s*\(\d{4}\)\s*$", "", s).strip()
-    if len(s) <= max_len:
-        return s
-    cut = s[:max_len].rsplit(" ", 1)[0].strip()
-    return cut or s[:max_len]
+    ).strip(" :.-–—")
+    if is_administrative_boilerplate(s):
+        return ""
+    return shorten_topic_naturally(s, max_len=44) or ""
 
 
-def _extract_course_subject_label(title: str, source: str, course_code: str) -> str:
-    src_base = os.path.splitext(source or "")[0].replace("_", " ")
-    raw = str(title or src_base or "").strip()
-    raw = re.sub(
-        r"^(?:Đề\s+cương\s+(?:chi\s+tiết\s+)?(?:học\s+phần|môn\s+học)\s*[:\-–—]?\s*)",
-        "",
-        raw,
-        flags=re.IGNORECASE,
-    ).strip()
-    raw = re.sub(r"\(\d{4}\)", "", raw)
-    if course_code:
-        raw = re.sub(
-            rf"[-–—:\s]*\b(?:mã(?:\s+học\s+phần|\s+hp)?\s*[:\-]?\s*)?\(?{re.escape(course_code)}\)?\s*",
-            " ",
-            raw,
-            flags=re.IGNORECASE,
+def shorten_topic_naturally(raw_topic: str, max_len: int = 68) -> str:
+    """Làm sạch và rút gọn tên đề mục tại dấu phân cách tự nhiên (:, ;, -, (), không cắt ngang giữa từ."""
+    cleaned = clean_display_term(raw_topic)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_len:
+        return cleaned
+    for sep in (":", ";", " - ", " – ", " — ", " ("):
+        if sep in cleaned:
+            head = cleaned.split(sep, 1)[0].strip(" -–—.,;:(")
+            if 8 <= len(head) <= max_len:
+                words = head.split()
+                if len(words) >= 2 and words[-1].lower() not in _VN_GRAMMAR_STOPWORDS:
+                    return head
+    return ""
+
+
+def _format_topic_phrase_in_sentence(topic: str) -> str:
+    """Giữ nguyên chữ hoa nếu đầu cụm là từ viết tắt / tên riêng tiếng Việt nhiều từ; ngược lại hạ thường đầu cụm."""
+    words = topic.split()
+    if not words:
+        return topic
+    w0 = words[0]
+    if w0.isupper() and len(w0) >= 2:
+        return topic
+    if len(words) >= 2 and all(w[0].isupper() for w in words[:2] if w and w[0].isalpha()):
+        # Tên ngành / tên môn học / địa danh viết hoa từng từ -> giữ nguyên cho đẹp tự nhiên
+        if w0.lower() not in {"quy", "điều", "các", "mục", "phạm", "đối", "thủ", "nguyên", "trách", "quyền"}:
+            return topic
+    return w0[0].lower() + topic[1:]
+
+
+def _classify_topic_kind(topic_low: str, hint_low: str = "") -> str:
+    combined = f"{topic_low} {hint_low}"
+    if any(kw in combined for kw in _PROCESS_TOPIC_KWS):
+        return "process"
+    if any(kw in combined for kw in _TABLE_METRIC_KWS):
+        return "table_metric"
+    return "policy"
+
+
+def synthesize_natural_question(
+    raw_topic: str,
+    doc_title: str = "",
+    semantic_hint: str = "",
+    variant: int = 0,
+) -> tuple[str, str] | None:
+    """Chuyển đổi tên đề mục/ngành sạch thành cặp (label, query) hoàn chỉnh câu và kết thúc bằng dấu '?'."""
+    topic = shorten_topic_naturally(raw_topic, max_len=66)
+    if not topic:
+        return None
+    if ":" in topic or any(qch in topic for qch in ('"', "“", "”")):
+        return None
+    if is_administrative_boilerplate(topic) or re.match(r"^Ban\s+hành\b", topic, re.IGNORECASE):
+        return None
+
+    topic_low = topic.lower()
+    if re.search(r":\s*(?:\d+|[a-zà-ỹđ\s]{1,25})$", topic_low):
+        return None
+    doc_subj = _strip_doc_title_prefix(doc_title)
+    _SKIP_ALWAYS_META = {"giải thích từ ngữ", "biểu mẫu áp dụng", "biễu mẫu áp dụng", "tài liệu viện dẫn", "tài liệu viện dẫn: iso"}
+    _SKIP_BARE_META_TOPICS = {
+        "mục đích", "mục đích của quy định", "tài liệu tham khảo",
+        "kiến thức", "kỹ năng", "nội dung", "mức độ tự chủ và trách nhiệm",
+        "phạm vi",
+    }
+    if topic_low in _SKIP_ALWAYS_META:
+        return None
+    if topic_low in _SKIP_BARE_META_TOPICS:
+        if not doc_subj or len(f"{topic} của {doc_subj}") > 68:
+            return None
+        topic = f"{topic} của {doc_subj}"
+        topic_low = topic.lower()
+    elif topic_low in _GENERIC_HEADING_TOPICS:
+        if not doc_subj or doc_subj.lower() in topic_low:
+            return None
+        candidate_with_ctx = f"{topic} ({doc_subj})"
+        if len(candidate_with_ctx) > 68:
+            return None
+        topic = candidate_with_ctx
+        topic_low = topic.lower()
+
+    t_body = _format_topic_phrase_in_sentence(topic)
+    kind = _classify_topic_kind(topic_low, semantic_hint.lower())
+
+    if kind == "process":
+        templates = (
+            f"Quy trình và thủ tục thực hiện {t_body} gồm những bước nào?",
+            f"Hồ sơ và trình tự thực hiện {t_body} được quy định ra sao?",
         )
-    raw = re.sub(r"[-–—:\s]*\b(?:mã\s+(?:học\s+phần|hp))\b[:\-]?\s*$", "", raw, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s+", " ", raw).strip(" -_:.")
-    if len(cleaned) >= 4:
-        return cleaned[:52]
-    fallback = _shorten_doc_topic(str(title or src_base or ""), max_len=48)
-    return fallback or course_code or "học phần này"
+    elif kind == "table_metric":
+        templates = (
+            f"Thông tin cụ thể về {t_body} được áp dụng ra sao?",
+            f"Mức áp dụng và chi tiết về {t_body} được quy định như thế nào?",
+        )
+    else:
+        templates = (
+            f"Chi tiết về {t_body} được quy định như thế nào?",
+            f"Điều kiện và đối tượng áp dụng của {t_body} là gì?",
+        )
+
+    q_full = re.sub(r"\s+", " ", templates[variant % len(templates)]).strip()
+    if not q_full.endswith("?") or len(q_full) < 18 or len(q_full) > 108:
+        return None
+    return (q_full, q_full)
 
 
-def _is_ctxh_prompt_pair(label: str, query: str) -> bool:
-    combined = f"{label} {query}".lower()
-    return any(tok in combined for tok in ("ctxh", "công tác xã hội", "hiến máu", "mùa hè xanh", "ban cán sự", "điểm rèn luyện"))
+def _is_valid_question_pair(label: str, query: str) -> bool:
+    lbl = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(label or ""))).strip()
+    q = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(query or ""))).strip()
+    if not lbl or not q:
+        return False
+    if "[" in lbl or "]" in lbl or "…" in lbl or "..." in lbl:
+        return False
+    if not lbl.endswith("?") or not q.endswith("?"):
+        return False
+    if len(lbl) < 16 or len(lbl) > 110 or len(q) < 18:
+        return False
+    if is_administrative_boilerplate(lbl) or is_administrative_boilerplate(q):
+        return False
+    return True
+
+
+def _deduplicate_followup_pairs(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Khử trùng lặp nghiêm ngặt và đảm bảo mọi nút gợi ý luôn trọn câu, kết thúc bằng dấu '?'."""
+    cleaned_out: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
+    seen_queries: set[str] = set()
+
+    for raw_lbl, raw_q in pairs:
+        lbl = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(raw_lbl or ""))).strip()
+        q = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(raw_q or ""))).strip()
+        if not _is_valid_question_pair(lbl, q):
+            continue
+        lbl_norm = _strip_accents_spaces(lbl)
+        q_norm = _strip_accents_spaces(q)
+        if lbl_norm in seen_labels or q_norm in seen_queries:
+            continue
+        if any(_jaccard_tokens(lbl, existing_l) >= 0.65 or _jaccard_tokens(q, existing_q) >= 0.70 for existing_l, existing_q in cleaned_out):
+            continue
+        seen_labels.add(lbl_norm)
+        seen_queries.add(q_norm)
+        cleaned_out.append((lbl, q))
+    return cleaned_out
+
+
+def build_corpus_welcome_questions(vector_db=None) -> list[dict[str, str]]:
+    """Sinh bộ câu hỏi gợi ý ban đầu hoàn chỉnh câu 100% từ kho văn bản hiện có (Zero-Touch)."""
+    lexicon = get_corpus_lexicon(vector_db)
+    if not lexicon.is_loaded():
+        lexicon.ensure_loaded(vector_db)
+    with lexicon._lock:
+        catalog_docs = list(lexicon.doc_catalog)
+
+    per_doc_pools: list[list[dict[str, str]]] = []
+    for doc_idx, d in enumerate(catalog_docs):
+        d_title = str(d.get("title") or "").strip()
+        d_folder = str(d.get("folder") or "").strip()
+        ents = [e for e in (d.get("entities") or []) if clean_display_term(e)]
+        cols = [c.lower() for c in (d.get("columns") or [])]
+        secs = list(d.get("sections") or [])
+        doc_cands: list[tuple[str, str]] = []
+
+        if ents and any("học phí" in c or "đơn giá" in c for c in cols):
+            pick_e = next((e for e in ents if "công nghệ thông tin" in e.lower()), ents[0])
+            ent_short = shorten_topic_naturally(pick_e, max_len=36)
+            if ent_short:
+                doc_cands.append((
+                    f"Học phí năm đầu ngành {ent_short} là bao nhiêu?",
+                    f"Học phí năm đầu tiên ngành {pick_e} là bao nhiêu?",
+                ))
+        if ents and any("tổ hợp" in c for c in cols):
+            pick_e = next((e for e in ents if "công nghệ thông tin" in e.lower()), ents[min(1, len(ents) - 1)])
+            ent_short = shorten_topic_naturally(pick_e, max_len=36)
+            if ent_short:
+                doc_cands.append((
+                    f"Ngành {ent_short} xét tuyển những tổ hợp môn nào?",
+                    f"Ngành {pick_e} xét tuyển những tổ hợp môn nào và ngưỡng điểm xét học bạ là bao nhiêu?",
+                ))
+
+        for s_idx, sec in enumerate(secs):
+            if len(doc_cands) >= 6:
+                break
+            leaf = sec.split(">")[-1].strip()
+            pair = synthesize_natural_question(leaf, doc_title=d_title, variant=doc_idx + s_idx)
+            if pair:
+                doc_cands.append(pair)
+
+        clean_dt = _strip_doc_title_prefix(d_title)
+        if clean_dt and len(clean_dt) >= 12:
+            pair_doc = synthesize_natural_question(clean_dt, doc_title=d_title, variant=doc_idx)
+            if pair_doc:
+                doc_cands.append(pair_doc)
+
+        deduped = _deduplicate_followup_pairs(doc_cands)
+        if deduped:
+            per_doc_pools.append([
+                {"label": lbl, "query": q, "source": str(d.get("source") or ""), "folder": d_folder}
+                for lbl, q in deduped
+            ])
+
+    # Xoay vòng qua từng tài liệu để mọi thư mục đều có cơ hội góp mặt
+    merged: list[dict[str, str]] = []
+    seen_q: set[str] = set()
+    max_depth = max((len(p) for p in per_doc_pools), default=0)
+    for depth in range(max_depth):
+        for pool in per_doc_pools:
+            if depth >= len(pool):
+                continue
+            item = pool[depth]
+            qn = _strip_accents_spaces(item["query"])
+            if qn in seen_q:
+                continue
+            if any(_jaccard_tokens(item["query"], ex["query"]) >= 0.70 for ex in merged):
+                continue
+            seen_q.add(qn)
+            merged.append(item)
+    return merged
 
 
 def build_adaptive_followup_pool(
@@ -2141,33 +1888,25 @@ def build_adaptive_followup_pool(
     vector_db=None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """
-    Sinh bộ gợi ý theo dõi động thích ứng trực tiếp từ tài liệu vừa truy xuất (title, doc_code,
-    dept_key, headings/corpus) kết hợp prompts.json; ngăn rò rỉ gợi ý CTXH (ctsv) sang nhóm
-    Đào tạo / CNTT / KHTC khi trả lời quy chế đào tạo hoặc đề cương học phần.
+    Sinh gợi ý câu hỏi nối tiếp tự nhiên, trọn câu kết thúc bằng dấu '?' từ đề mục [Mục: ...]
+    và thực thể trong ngữ cảnh vừa truy xuất.
     """
     q_text = (query_or_content or "").lower()
-    reply_text = (assistant_reply or "").lower()
-
     doc_title = ""
-    doc_snippet = ""
-    doc_dept_key = ""
     doc_source = ""
-    doc_code = ""
-    if sources and isinstance(sources, list) and len(sources) > 0:
+    doc_section = ""
+
+    if sources and isinstance(sources, list):
         src0 = sources[0]
         if isinstance(src0, dict):
             doc_title = str(src0.get("title") or src0.get("short_title") or "").strip()
-            doc_snippet = str(src0.get("snippet") or "")[:400].lower()
-            doc_dept_key = str(src0.get("dept_key") or "").lower().strip()
             doc_source = str(src0.get("source") or src0.get("file") or "").strip()
-            doc_code = str(src0.get("doc_code") or "").strip()
+            doc_section = str(src0.get("section") or src0.get("article") or "").strip()
         else:
             meta = getattr(src0, "metadata", {}) or {}
             doc_title = str(meta.get("title") or "").strip()
-            doc_snippet = str(getattr(src0, "page_content", "") or "")[:400].lower()
-            doc_dept_key = str(meta.get("dept_key") or "").lower().strip()
             doc_source = str(meta.get("source") or "").strip()
-            doc_code = str(meta.get("doc_code") or "").strip()
+            doc_section = str(meta.get("section") or "").strip()
 
     lexicon = get_corpus_lexicon(vector_db)
     matched_doc = None
@@ -2175,284 +1914,228 @@ def build_adaptive_followup_pool(
         if doc_source and doc_source in lexicon._catalog_by_source:
             matched_doc = lexicon._catalog_by_source[doc_source]
         elif doc_title:
-            for entry in lexicon.doc_catalog:
-                if entry.get("title", "").lower() == doc_title.lower():
-                    matched_doc = entry
-                    break
+            matched_doc = next((e for e in lexicon.doc_catalog if e.get("title", "").lower() == doc_title.lower()), None)
     if matched_doc is None:
         matched_doc = lexicon.find_best_doc_for_text(f"{doc_title} {query_or_content}")
 
+    dynamic_primary: list[tuple[str, str]] = []
     if matched_doc:
-        doc_title = doc_title or str(matched_doc.get("title") or "")
-        doc_source = doc_source or str(matched_doc.get("source") or "")
-        doc_code = doc_code or str(matched_doc.get("doc_code") or "")
-        if not doc_dept_key:
-            doc_dept_key = str(matched_doc.get("dept_key") or "").lower().strip()
+        d_title = str(matched_doc.get("title") or doc_title or doc_source).strip()
+        entities = [e for e in (matched_doc.get("entities") or []) if clean_display_term(e)]
+        columns = [c.lower() for c in (matched_doc.get("columns") or [])]
+        sections = matched_doc.get("sections") or []
 
-    doc_title_low = doc_title.lower()
-    course_codes = [
-        c.upper() for c in ((matched_doc or {}).get("codes", []) or [])
-        if re.match(r"^[a-z]{2,5}\d{2,6}$", str(c).lower())
-    ]
-    if not course_codes and (doc_title or doc_source):
-        course_codes = [c.upper() for c in re.findall(r"\b[A-Za-z]{2,5}\d{2,6}\b", f"{doc_title} {doc_source}")]
-    is_syllabus = bool(course_codes) or ("đề cương" in doc_title_low) or ("bm-dt" in doc_source.lower())
+        active_entity = next((ent for ent in entities if ent.lower() in q_text), "")
+        other_entity = next((ent for ent in entities if ent.lower() not in q_text), "")
 
-    doc_dynamic_prompts: list[tuple[str, str]] = []
-    if is_syllabus:
-        c_code = course_codes[0] if course_codes else ""
-        subj_name = _extract_course_subject_label(doc_title, doc_source, c_code)
-        code_tag = f" ({c_code})" if c_code and c_code.lower() not in subj_name.lower() else ""
-        short_ref = c_code or _shorten_doc_topic(subj_name, 24)
-        sample_blob = f"{(matched_doc or {}).get('sample_text', '')} {doc_snippet}".lower()
+        has_tuition_col = any("học phí" in c or "đơn giá" in c for c in columns)
+        has_combo_col = any("tổ hợp" in c for c in columns)
 
-        if not any(kw in q_text for kw in ("tín chỉ", "đánh giá", "điểm quá trình", "cuối kỳ", "tỷ trọng", "hệ số")):
-            doc_dynamic_prompts.append((
-                f"Đánh giá & tỷ trọng điểm {short_ref}"[:52],
-                f"Học phần {subj_name}{code_tag} đánh giá điểm quá trình và thi cuối kỳ theo tỷ trọng nào?",
-            ))
-        if not any(kw in q_text for kw in ("chuẩn đầu ra", "cđr", "clo", "mục tiêu")):
-            doc_dynamic_prompts.append((
-                f"Chuẩn đầu ra & mục tiêu {short_ref}"[:52],
-                f"Chuẩn đầu ra (CĐR) và mục tiêu của học phần {subj_name}{code_tag} gồm những nội dung gì?",
-            ))
-        if not any(kw in q_text for kw in ("hệ điều hành", "phần mềm", "framework", "thư viện", "cài đặt", "công cụ")):
-            doc_dynamic_prompts.append((
-                f"Phần mềm & công cụ thực hành {short_ref}"[:52],
-                f"Học phần {subj_name}{code_tag} yêu cầu cài đặt và sử dụng phần mềm hoặc công cụ thực hành nào?",
-            ))
-        if not any(kw in q_text for kw in ("chuyên cần", "dự lớp", "vắng", "dự thi", "điều kiện")):
-            doc_dynamic_prompts.append((
-                f"Điều kiện chuyên cần & dự thi {short_ref}"[:52],
-                f"Điều kiện chuyên cần dự lớp và dự thi kết thúc học phần {subj_name}{code_tag} là gì?",
-            ))
-        if not any(kw in q_text for kw in ("giáo trình", "tài liệu")):
-            if "giáo trình" in sample_blob or "tài liệu" in sample_blob:
-                doc_dynamic_prompts.append((
-                    f"Giáo trình & tài liệu {short_ref}"[:52],
-                    f"Học phần {subj_name}{code_tag} sử dụng giáo trình và tài liệu tham khảo nào?",
+        if active_entity:
+            ent_short = shorten_topic_naturally(active_entity, max_len=36) or active_entity
+            if has_combo_col and "tổ hợp" not in q_text:
+                dynamic_primary.append((
+                    f"Ngành {ent_short} xét tuyển những tổ hợp môn nào?",
+                    f"Ngành {active_entity} xét tuyển những tổ hợp môn nào?",
                 ))
-    elif matched_doc:
-        topic_short = _shorten_doc_topic(doc_title or doc_source, max_len=28)
-        doc_ref = doc_title or topic_short
-        sample_blob = f"{matched_doc.get('sample_text', '')} {doc_snippet}".lower()
-        for h in matched_doc.get("headings", []):
-            h_low = h.lower()
-            if h_low in q_text or len(h) < 8:
-                continue
-            lbl = f"{h[:30].rstrip()} ({topic_short[:18]})" if len(h) > 30 else f"{h} ({topic_short})"
-            if len(lbl) > 54:
-                lbl = f"{h[:51].rstrip()}..."
-            doc_dynamic_prompts.append((
-                lbl,
-                f"{h} trong {doc_ref} được quy định cụ thể như thế nào?",
-            ))
-            if len(doc_dynamic_prompts) >= 3:
+            if has_tuition_col and "học phí" not in q_text and "đơn giá" not in q_text:
+                dynamic_primary.append((
+                    f"Học phí năm đầu ngành {ent_short} là bao nhiêu?",
+                    f"Học phí năm đầu tiên ngành {active_entity} là bao nhiêu?",
+                ))
+            if "học bạ" not in q_text and any("phương thức" in s.lower() or "tuyển sinh" in s.lower() for s in sections):
+                dynamic_primary.append((
+                    "Ngưỡng điểm xét học bạ và thi THPT là bao nhiêu?",
+                    "Ngưỡng điểm xét học bạ và xét điểm thi tốt nghiệp THPT là bao nhiêu?",
+                ))
+            if "điểm cộng" not in q_text and any("tuyển sinh" in s.lower() for s in sections):
+                dynamic_primary.append((
+                    "Chính sách cộng điểm ưu tiên xét tuyển ra sao?",
+                    "Chính sách cộng điểm khuyến khích và ưu tiên khi xét tuyển được quy định như thế nào?",
+                ))
+
+        if other_entity and len(dynamic_primary) < 4:
+            o_short = shorten_topic_naturally(other_entity, max_len=34) or other_entity
+            if has_tuition_col:
+                dynamic_primary.append((
+                    f"Học phí và tổ hợp ngành {o_short} ra sao?",
+                    f"Ngành {other_entity} xét tuyển tổ hợp nào và học phí học kỳ đầu là bao nhiêu?",
+                ))
+
+        # Gợi ý từ các mục [Mục: ...] khác của cùng tài liệu chưa được hỏi, chuyển hóa trọn câu
+        for s_idx, sec in enumerate(sections):
+            if len(dynamic_primary) >= 6:
                 break
-        if len(doc_dynamic_prompts) < 3:
-            aspect_rules = (
-                (("lệ phí", "mức thu", "mức hỗ trợ", "đồng/tháng", "chi phí"),
-                 f"Mức phí & chi phí ({topic_short})",
-                 f"Mức lệ phí hoặc chi phí được quy định trong {doc_ref} là bao nhiêu?"),
-                (("đối tượng", "điều kiện", "tiêu chuẩn"),
-                 f"Đối tượng & điều kiện ({topic_short})",
-                 f"Đối tượng áp dụng và điều kiện theo {doc_ref} gồm những gì?"),
-                (("hồ sơ", "thủ tục", "đăng ký", "nộp đơn"),
-                 f"Hồ sơ & thủ tục ({topic_short})",
-                 f"Hồ sơ và thủ tục thực hiện theo {doc_ref} gồm những bước nào?"),
-                (("nội quy", "trách nhiệm", "xử lý", "kỷ luật", "vi phạm"),
-                 f"Quy định & xử lý vi phạm ({topic_short})",
-                 f"Quy định tuân thủ và xử lý vi phạm theo {doc_ref} như thế nào?"),
-            )
-            for cues, lbl, qq in aspect_rules:
-                if any(c in sample_blob for c in cues) and not any(c in q_text for c in cues):
-                    doc_dynamic_prompts.append((lbl[:54], qq))
-
-    categories = config.get("categories", {})
-    cat_allowed_for_dept = {
-        "dao_tao": {"hoc_vu_tot_nghiep", "ky_luat_noi_quy"},
-        "cntt": {"hoc_vu_tot_nghiep", "ky_luat_noi_quy"},
-        "khtc": {"hoc_phi", "hoc_vu_tot_nghiep"},
-        "ctsv": {"hoc_bong", "ctxh_ren_luyen", "ky_luat_noi_quy"},
-    }
-    allowed_cats = cat_allowed_for_dept.get(doc_dept_key)
-
-    best_cat_key = None
-    best_score = 0
-    for cat_key, cat_data in categories.items():
-        if allowed_cats is not None and cat_key not in allowed_cats:
-            continue
-        kws = [str(kw).lower() for kw in cat_data.get("keywords", []) if kw]
-        score = 0
-        for kw in kws:
-            if doc_title_low and kw in doc_title_low:
-                score += 4
-            if q_text and kw in q_text:
-                score += 3
-            if reply_text and kw in reply_text:
-                score += 2
-            if doc_snippet and kw in doc_snippet:
-                score += 1
-        if score > best_score:
-            best_score = score
-            best_cat_key = cat_key
-
-    if not best_cat_key and doc_dept_key:
-        dept_to_category = {
-            "dao_tao": "hoc_vu_tot_nghiep",
-            "cntt": "hoc_vu_tot_nghiep",
-            "khtc": "hoc_phi",
-            "ctsv": "ctxh_ren_luyen",
-        }
-        mapped_cat = dept_to_category.get(doc_dept_key)
-        if mapped_cat in categories:
-            best_cat_key = mapped_cat
-
-    suppress_ctxh = doc_dept_key in ("dao_tao", "cntt", "khtc") or is_syllabus
-    cat_prompts = [
-        (p["label"], p["query"])
-        for p in categories.get(best_cat_key, {}).get("prompts", [])
-        if not (suppress_ctxh and _is_ctxh_prompt_pair(p["label"], p["query"]))
-    ] if best_cat_key and best_cat_key in categories else []
-
-    init_prompts = [
-        (p["label"], p["query"])
-        for p in config.get("initial_prompts", [])
-        if not (suppress_ctxh and _is_ctxh_prompt_pair(p["label"], p["query"]))
-    ]
-
-    # Với đề cương học phần hoặc văn bản mới chưa có sẵn nhóm từ khóa mạnh trong prompts.json,
-    # đặt gợi ý động sinh từ chính tài liệu vừa truy xuất lên ưu tiên số 1.
-    if doc_dynamic_prompts and (is_syllabus or best_score < 6):
-        primary_raw = doc_dynamic_prompts + (cat_prompts if cat_prompts else init_prompts)
-    elif cat_prompts:
-        primary_raw = cat_prompts + doc_dynamic_prompts
-    else:
-        primary_raw = doc_dynamic_prompts + init_prompts
-
-    secondary_raw: list[tuple[str, str]] = []
-    for ckey, cdata in categories.items():
-        if ckey == best_cat_key:
-            continue
-        if suppress_ctxh and ckey == "ctxh_ren_luyen":
-            continue
-        for p in cdata.get("prompts", []):
-            if suppress_ctxh and _is_ctxh_prompt_pair(p["label"], p["query"]):
+            sec_leaf = sec.split(">")[-1].strip()
+            sec_clean = clean_display_term(sec_leaf)
+            if not sec_clean or sec_clean.lower() in q_text or (doc_section and sec == doc_section):
                 continue
-            secondary_raw.append((p["label"], p["query"]))
-    secondary_raw.extend(init_prompts)
-    return primary_raw, secondary_raw
+            pair = synthesize_natural_question(sec_leaf, doc_title=d_title, variant=s_idx)
+            if pair:
+                dynamic_primary.append(pair)
+
+    # Gợi ý dự phòng từ các tài liệu hiện có trong kho và prompts.json (chỉ giữ mục đang có tài liệu trong kho)
+    secondary_candidates: list[tuple[str, str]] = []
+    with lexicon._lock:
+        other_docs = [d for d in lexicon.doc_catalog if not matched_doc or d.get("source") != matched_doc.get("source")]
+    for d_idx, od in enumerate(other_docs[:6]):
+        ot = str(od.get("title") or od.get("source") or "").strip()
+        o_secs = od.get("sections") or []
+        added_from_doc = False
+        for s_idx, osec in enumerate(o_secs[:3]):
+            pair = synthesize_natural_question(osec.split(">")[-1].strip(), doc_title=ot, variant=d_idx + s_idx)
+            if pair and osec.split(">")[-1].strip().lower() not in q_text:
+                secondary_candidates.append(pair)
+                added_from_doc = True
+                break
+        if not added_from_doc:
+            ot_short = _strip_doc_title_prefix(ot)
+            if ot_short and ot_short.lower() not in q_text:
+                pair_doc = synthesize_natural_question(ot_short, doc_title=ot, variant=d_idx)
+                if pair_doc:
+                    secondary_candidates.append(pair_doc)
+
+    if lexicon.is_loaded():
+        for p in (config or {}).get("initial_prompts", []):
+            if isinstance(p, dict) and p.get("query") and lexicon.has_domain_match(str(p["query"]).lower()):
+                q_str = str(p["query"]).strip()
+                lbl_str = str(p.get("label") or q_str).lstrip("◈ ").strip()
+                if not lbl_str.endswith("?"):
+                    lbl_str = q_str
+                secondary_candidates.append((lbl_str if len(lbl_str) <= 100 else q_str, q_str))
+        for cdata in ((config or {}).get("categories") or {}).values():
+            for p in (cdata or {}).get("prompts", []):
+                if isinstance(p, dict) and p.get("query") and lexicon.has_domain_match(str(p["query"]).lower()):
+                    q_str = str(p["query"]).strip()
+                    lbl_str = str(p.get("label") or q_str).lstrip("◈ ").strip()
+                    if not lbl_str.endswith("?"):
+                        lbl_str = q_str
+                    secondary_candidates.append((lbl_str if len(lbl_str) <= 100 else q_str, q_str))
+
+    dedup_primary = _deduplicate_followup_pairs(dynamic_primary)
+    dedup_secondary = _deduplicate_followup_pairs(secondary_candidates)
+    return dedup_primary, dedup_secondary
 
 
-def _on_kb_changed(vector_db, sync_result: dict) -> None:
-    """Callback sự kiện khi ingest đồng bộ thêm/sửa/xóa file: tự làm mới BM25, Lexicon & Semantic Cache."""
-    global _GLOBAL_BM25_DATA
-    if "_GLOBAL_SEMANTIC_CACHE" in globals() and _GLOBAL_SEMANTIC_CACHE is not None:
+# =======================================================
+# QUẢN LÝ CẤU HÌNH MODEL AI ĐỘNG (PERSISTENT JSON)
+# =======================================================
+def load_model_config() -> dict:
+    with _MODEL_CFG_LOCK:
+        if MODEL_CONFIG_PATH.exists():
+            try:
+                data = json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
+                active = str(data.get("active_model", "")).strip()
+                fallback_k = get_default_top_k_for_model(active)
+                raw_k = data.get("top_k", fallback_k)
+                try:
+                    top_k_val = max(1, min(20, int(raw_k)))
+                except (TypeError, ValueError):
+                    top_k_val = fallback_k
+                if active in SUPPORTED_MODEL_IDS:
+                    data["top_k"] = top_k_val
+                    return data
+            except Exception:
+                pass
+        default_cfg = {
+            "active_model": DEFAULT_ACTIVE_MODEL,
+            "top_k": get_default_top_k_for_model(DEFAULT_ACTIVE_MODEL),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
         try:
-            _GLOBAL_SEMANTIC_CACHE.clear()
+            MODEL_CONFIG_PATH.write_text(json.dumps(default_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
-
-    if _is_global_vector_db(vector_db):
-        _GLOBAL_BM25_DATA = None
-        try:
-            get_bm25_index.clear()
-        except Exception:
-            pass
-        get_bm25_index()
-        get_corpus_lexicon().refresh_from_vector_db(vector_db or get_vector_db())
-    else:
-        db_id = id(vector_db)
-        _BM25_BY_DB_ID.pop(db_id, None)
-        get_bm25_index(vector_db)
-        get_corpus_lexicon(vector_db).refresh_from_vector_db(vector_db)
+        return default_cfg
 
 
-register_kb_change_listener(_on_kb_changed)
+def get_active_model_id() -> str:
+    return str(load_model_config().get("active_model") or DEFAULT_ACTIVE_MODEL)
 
 
-def get_bm25_index(vector_db=None):
-    """Khởi tạo và cache chỉ mục BM25 toàn văn từ ChromaDB để phục vụ Hybrid Search (hỗ trợ cả global DB và sandbox DB)."""
-    global _GLOBAL_BM25_DATA
-    if _is_global_vector_db(vector_db):
-        if _GLOBAL_BM25_DATA is not None:
-            return _GLOBAL_BM25_DATA
-        vdb = get_vector_db()
-        data = vdb.get(include=["documents", "metadatas"])
-        raw_docs = data.get("documents", []) or []
-        raw_metas = data.get("metadatas", []) or []
-        departments = load_departments_config()
-        _GLOBAL_BM25_DATA = _expand_bm25_corpus(raw_docs, raw_metas, departments)
-        return _GLOBAL_BM25_DATA
-
-    db_id = id(vector_db)
-    cached = _BM25_BY_DB_ID.get(db_id)
-    if cached is not None:
-        return cached
-    data = vector_db.get(include=["documents", "metadatas"])
-    raw_docs = data.get("documents", []) or []
-    raw_metas = data.get("metadatas", []) or []
-    departments = load_departments_config()
-    bm25_built = _expand_bm25_corpus(raw_docs, raw_metas, departments)
-    _BM25_BY_DB_ID[db_id] = bm25_built
-    return bm25_built
-
-
-def get_data_dir_signature(data_dir: str = DATA_PATH) -> tuple:
-    """Tính nhanh chữ ký (tên, mtime, kích thước) của các tệp hợp lệ trong thư mục data/ (< 5ms)."""
-    if not os.path.isdir(data_dir):
-        return ()
-    excluded_set = set(EXCLUDED_SOURCE_FILES) | {str(f).lower() for f in INGEST_EXCLUDED_FILES}
-    sig_items = []
+def get_active_top_k() -> int:
+    cfg = load_model_config()
+    active = str(cfg.get("active_model") or DEFAULT_ACTIVE_MODEL)
+    fallback_k = get_default_top_k_for_model(active)
     try:
-        with os.scandir(data_dir) as it:
-            for entry in it:
-                fname = entry.name
-                if fname.startswith(("~$", ".")) or not entry.is_file():
-                    continue
-                ext = os.path.splitext(fname)[1].lower()
-                if ext not in SUPPORTED_EXTENSIONS:
-                    continue
-                fname_lower = fname.lower()
-                if fname_lower in excluded_set or fname_lower.startswith("nghi_quyet_"):
-                    continue
-                st_res = entry.stat()
-                sig_items.append((fname, round(st_res.st_mtime, 2), st_res.st_size))
-    except Exception:
-        return ()
-    sig_items.sort()
-    return tuple(sig_items)
+        return max(1, min(20, int(cfg.get("top_k", fallback_k))))
+    except (TypeError, ValueError):
+        return fallback_k
 
 
-def auto_sync_knowledge_base(force: bool = False) -> dict:
-    """
-    Kiểm tra chữ ký thư mục data/ với chi phí < 5ms; chỉ đồng bộ ChromaDB & làm mới BM25 RRF
-    + CorpusAdaptiveLexicon khi phát hiện có file mới, file sửa đổi hoặc file bị xóa.
-    An toàn đa luồng khi chạy song song với watcher nền 2 giây.
-    """
-    global _LAST_DATA_DIR_SIGNATURE
-    current_sig = get_data_dir_signature(DATA_PATH)
-    if not force and _LAST_DATA_DIR_SIGNATURE == current_sig:
-        return {"changed": False, "added": [], "updated": [], "deleted": []}
-
-    with _AUTO_SYNC_LOCK:
-        current_sig = get_data_dir_signature(DATA_PATH)
-        if not force and _LAST_DATA_DIR_SIGNATURE == current_sig:
-            return {"changed": False, "added": [], "updated": [], "deleted": []}
-
-        vector_db = get_vector_db()
-        sync_res = sync_knowledge_base_from_data_dir(vector_db=vector_db)
-        if not sync_res.get("skipped"):
-            _LAST_DATA_DIR_SIGNATURE = current_sig
-
-        if sync_res.get("changed"):
-            print(f"[AUTO-SYNC] Đồng bộ hoàn tất và đã làm mới Hybrid BM25 Index + Adaptive Lexicon: {sync_res}")
-
-        return sync_res
+def set_active_top_k(top_k: int) -> dict:
+    try:
+        clamped_k = max(1, min(20, int(top_k)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Tham số Top-K phải là số nguyên từ 1 đến 20.") from exc
+    with _MODEL_CFG_LOCK:
+        cur = load_model_config()
+        cfg = {
+            "active_model": cur.get("active_model") or DEFAULT_ACTIVE_MODEL,
+            "top_k": clamped_k,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        MODEL_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return get_supported_models_info()
 
 
-def _parse_keys_value(raw_val):
-    """Chuẩn hóa giá trị key (list hoặc chuỗi phân tách bởi dấu phẩy/xuống dòng) thành danh sách các API key sạch."""
+def get_supported_models_info() -> dict:
+    active = get_active_model_id()
+    top_k = get_active_top_k()
+    return {
+        "active_model": active,
+        "top_k": top_k,
+        "default_top_k": get_default_top_k_for_model(active),
+        "model_topk_profiles": MODEL_TOPK_PROFILES,
+        "models": [
+            {**m, "active": m["id"] == active}
+            for m in SUPPORTED_AI_MODELS
+        ],
+        "embedding_model": {
+            "id": EMBEDDING_MODEL_NAME,
+            "name": "vietnamese-bi-encoder",
+            "full_name": EMBEDDING_MODEL_NAME,
+            "dimension": 768,
+            "metric": "Cosine Similarity (L2-normalized)",
+            "loaded": _GLOBAL_EMBEDDINGS is not None,
+        },
+        "vector_db": {
+            "engine": "ChromaDB",
+            "persist_directory": str(DB_PATH),
+            "space": "cosine",
+            "top_k": top_k,
+        },
+    }
+
+
+def set_active_model_id(model_id: str, top_k: int | None = None) -> dict:
+    clean_id = str(model_id or "").strip()
+    if clean_id not in SUPPORTED_MODEL_IDS:
+        raise ValueError(f"Model không hợp lệ: {clean_id}. Hỗ trợ: {', '.join(SUPPORTED_MODEL_IDS)}")
+    # Nếu request không truyền kèm top_k tùy chỉnh -> tự động áp dụng đúng Top-K mặc định của model vừa chọn
+    next_k = get_default_top_k_for_model(clean_id) if top_k is None else max(1, min(20, int(top_k)))
+    cfg = {
+        "active_model": clean_id,
+        "top_k": next_k,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with _MODEL_CFG_LOCK:
+        MODEL_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Cập nhật tức thì ưu tiên model trên RotatingResilientLLM đang chạy
+    with _GROQ_STATE_LOCK:
+        _DEAD_GROQ_MODELS.discard(clean_id)
+        _COOLDOWN_GROQ_MODELS.pop(clean_id, None)
+
+    if _GLOBAL_CHAIN is not None and hasattr(_GLOBAL_CHAIN, "llm") and hasattr(_GLOBAL_CHAIN.llm, "set_active_model"):
+        _GLOBAL_CHAIN.llm.set_active_model(clean_id)
+    if _GLOBAL_LLM is not None and hasattr(_GLOBAL_LLM, "set_active_model"):
+        _GLOBAL_LLM.set_active_model(clean_id)
+
+    return get_supported_models_info()
+
+
+def _parse_keys_value(raw_val) -> list[str]:
     if not raw_val:
         return []
     if isinstance(raw_val, (list, tuple, set)):
@@ -2461,124 +2144,69 @@ def _parse_keys_value(raw_val):
             items.extend(str(item).replace("\n", ",").split(","))
     else:
         items = str(raw_val).replace("\n", ",").split(",")
-
     cleaned = []
     for k in items:
-        key_str = k.strip().strip('"').strip("'")
-        if key_str and key_str not in cleaned:
-            cleaned.append(key_str)
+        ks = k.strip().strip('"').strip("'")
+        if ks and ks not in cleaned:
+            cleaned.append(ks)
     return cleaned
 
 
 def _load_secrets_toml_fallback() -> dict:
-    """Đọc trực tiếp tệp .streamlit/secrets.toml bằng tomllib khi chạy ngoài runtime Streamlit (FastAPI/CLI)."""
     global _TOML_SECRETS_CACHE
     if _TOML_SECRETS_CACHE is not None:
         return _TOML_SECRETS_CACHE
-
-    if tomllib is None:
-        _TOML_SECRETS_CACHE = {}
-        return _TOML_SECRETS_CACHE
-
-    candidate_paths = (
-        Path(__file__).parent / ".streamlit" / "secrets.toml",
-        Path.cwd() / ".streamlit" / "secrets.toml",
-    )
-    for sec_path in candidate_paths:
-        if sec_path.is_file():
-            try:
-                with open(sec_path, "rb") as f:
-                    data = tomllib.load(f)
-                if isinstance(data, dict):
-                    _TOML_SECRETS_CACHE = data
-                    return _TOML_SECRETS_CACHE
-            except Exception:
-                pass
+    secrets_path = BASE_DIR / ".streamlit" / "secrets.toml"
+    if tomllib is not None and secrets_path.exists():
+        try:
+            with open(secrets_path, "rb") as f:
+                _TOML_SECRETS_CACHE = tomllib.load(f)
+                return _TOML_SECRETS_CACHE
+        except Exception:
+            pass
     _TOML_SECRETS_CACHE = {}
     return _TOML_SECRETS_CACHE
 
 
-def _collect_secret_or_env_keys(sec_names: tuple[str, ...]) -> list[str]:
-    """Đọc key từ st.secrets (nếu trong Streamlit runtime), dự phòng .streamlit/secrets.toml (tomllib) và biến môi trường."""
+def get_all_google_api_keys() -> list[str]:
     raw_keys = []
-    in_st_runtime = False
-    try:
-        rt = getattr(st, "runtime", None)
-        if rt is not None and callable(getattr(rt, "exists", None)):
-            in_st_runtime = bool(rt.exists())
-    except Exception:
-        in_st_runtime = False
-
-    if in_st_runtime and hasattr(st, "secrets"):
-        try:
-            for sec_name in sec_names:
-                if sec_name in st.secrets:
-                    val = st.secrets[sec_name]
-                    if isinstance(val, str):
-                        raw_keys.append(val)
-                    elif isinstance(val, (list, tuple, set)):
-                        raw_keys.extend(list(val))
-                    else:
-                        raw_keys.extend(_parse_keys_value(val))
-        except Exception:
-            pass
-
-    if not raw_keys:
-        toml_data = _load_secrets_toml_fallback()
-        for sec_name in sec_names:
-            if sec_name in toml_data:
-                raw_keys.extend(_parse_keys_value(toml_data[sec_name]))
-
-    for env_name in sec_names:
-        env_val = os.getenv(env_name)
-        if env_val:
-            raw_keys.extend(_parse_keys_value(env_val))
-
-    return _parse_keys_value(raw_keys)
-
-
-def get_all_google_api_keys():
-    """
-    Đọc danh sách khóa API từ st.secrets, .streamlit/secrets.toml (tomllib) hoặc biến môi trường:
-    - Nếu là string (GEMINI_API_KEY): tự động bọc thành list.
-    - Nếu là list (GEMINI_API_KEYS): giữ nguyên list.
-    - Kiểm tra hợp lệ: Bắt buộc key phải bắt đầu bằng 'AIzaSy' (bỏ qua ngay lập tức các chuỗi
-      bắt đầu bằng 'AQ...' hoặc chuỗi rác để tránh treo timeout 40s).
-    """
-    cleaned = _collect_secret_or_env_keys(("GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEYS", "GOOGLE_API_KEY"))
-    # Lọc nghiêm ngặt: Chỉ giữ lại các key Google hợp lệ bắt đầu bằng 'AIzaSy'
-    valid_keys = [k for k in cleaned if k.startswith("AIzaSy")]
-    return valid_keys
-
-
-def get_google_api_key():
-    """Lấy 1 API key theo cơ chế Round-Robin toàn cục (_CURRENT_KEY_INDEX)."""
-    global _CURRENT_KEY_INDEX
-    keys = get_all_google_api_keys()
-    if not keys:
-        return None
-    with _GROQ_STATE_LOCK:
-        idx = _CURRENT_KEY_INDEX % len(keys)
-        _CURRENT_KEY_INDEX = (_CURRENT_KEY_INDEX + 1) % len(keys)
-    return keys[idx]
+    for env_name in ("GOOGLE_API_KEYS", "GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        val = os.getenv(env_name)
+        if val:
+            raw_keys.extend(_parse_keys_value(val))
+    toml_data = _load_secrets_toml_fallback()
+    for k_name in ("GOOGLE_API_KEYS", "GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        if k_name in toml_data:
+            raw_keys.extend(_parse_keys_value(toml_data[k_name]))
+    valid = []
+    for k in raw_keys:
+        if k.startswith("AIzaSy") and len(k) >= 30 and k not in valid:
+            valid.append(k)
+    return valid
 
 
 def get_all_groq_api_keys() -> list[str]:
-    """Đọc danh sách Groq API key từ GROQ_API_KEYS / GROQ_API_KEY trong st.secrets, secrets.toml hoặc biến môi trường."""
-    return _collect_secret_or_env_keys(("GROQ_API_KEYS", "GROQ_API_KEY"))
+    raw_keys = []
+    for env_name in ("GROQ_API_KEYS", "GROQ_API_KEY"):
+        val = os.getenv(env_name)
+        if val:
+            raw_keys.extend(_parse_keys_value(val))
+    toml_data = _load_secrets_toml_fallback()
+    for k_name in ("GROQ_API_KEYS", "GROQ_API_KEY"):
+        if k_name in toml_data:
+            raw_keys.extend(_parse_keys_value(toml_data[k_name]))
+    valid = []
+    for k in raw_keys:
+        if k.startswith("gsk_") and len(k) >= 20 and k not in valid:
+            valid.append(k)
+    return valid
 
 
-def get_groq_api_key():
-    """
-    Lấy Groq API key theo cơ chế Round-Robin khi cấu hình nhiều key (GROQ_API_KEYS);
-    tương thích 100% khi chỉ cấu hình 1 key GROQ_API_KEY.
-    """
+def get_groq_api_key() -> str | None:
     global _CURRENT_GROQ_KEY_INDEX
     keys = get_all_groq_api_keys()
     if not keys:
         return None
-    if len(keys) == 1:
-        return keys[0]
     with _GROQ_STATE_LOCK:
         idx = _CURRENT_GROQ_KEY_INDEX % len(keys)
         _CURRENT_GROQ_KEY_INDEX = (_CURRENT_GROQ_KEY_INDEX + 1) % len(keys)
@@ -2587,136 +2215,43 @@ def get_groq_api_key():
 
 @st.cache_resource(show_spinner=False)
 def get_embedding_model():
-    """Luôn sử dụng mô hình SentenceTransformer để khớp 100% với dữ liệu ChromaDB đã lưu."""
+    """Singleton vietnamese-bi-encoder giữ nóng trong RAM, dùng chung với ingest.py (nhúng theo lô batch_size=32)."""
     global _GLOBAL_EMBEDDINGS
     if _GLOBAL_EMBEDDINGS is not None:
         return _GLOBAL_EMBEDDINGS
-
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-
-    device = "cpu"
-    try:
-        torch.set_num_threads(min(8, os.cpu_count() or 4))
-    except Exception:
-        pass
-
-    _GLOBAL_EMBEDDINGS = HuggingFaceEmbeddings(
-        model_name="bkai-foundation-models/vietnamese-bi-encoder",
-        model_kwargs={"device": device},
-        encode_kwargs={"normalize_embeddings": True, "batch_size": 32}
-    )
+    _GLOBAL_EMBEDDINGS = get_ingest_embedding_model()
+    set_shared_embedding_model(_GLOBAL_EMBEDDINGS)
     return _GLOBAL_EMBEDDINGS
 
 
 @st.cache_resource(show_spinner=False)
 def get_vector_db():
-    """Khởi tạo kết nối ChromaDB với persist_directory có sẵn, chuyển đổi Cosine Distance sang Relevance Score [0, 1]."""
     global _GLOBAL_VECTOR_DB
     if _GLOBAL_VECTOR_DB is not None:
         return _GLOBAL_VECTOR_DB
-    
-    embedding_model = get_embedding_model()
     _GLOBAL_VECTOR_DB = Chroma(
         persist_directory=DB_PATH,
-        embedding_function=embedding_model,
+        embedding_function=get_embedding_model(),
         collection_metadata={"hnsw:space": "cosine"},
-        relevance_score_fn=lambda distance: max(0.0, min(1.0, 1.0 - float(distance)))
     )
     return _GLOBAL_VECTOR_DB
 
 
-# ==============================================================================
-# SEMANTIC CACHE (REUSE RAM SINGLETON EMBEDDINGS + 3 STRICT GUARDS)
-# ==============================================================================
-_QUERY_VEC_LOCK = threading.Lock()
-_QUERY_VEC_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
-_QUERY_VEC_CACHE_MAX = 1024
-
+# =======================================================
+# SEMANTIC ANSWER CACHE (COSINE >= 0.95 + ENTITY/NUM GUARD)
+# =======================================================
 _SEMANTIC_CACHE_NUMERIC_CODE_RE = re.compile(
-    r'\b[a-zA-Z]{2,6}\d{2,6}\b|\d+(?:[.,/-]\d+)*%?'
+    r"\b(?:\d+(?:[.,]\d+)*%?|[a-z]{1,5}\d{2,6}(?:_[a-z0-9]{1,5})?|\d{7}(?:_[a-z0-9]{1,5})?)\b",
+    re.IGNORECASE,
 )
-_SEMANTIC_ABBREV_PATTERNS = (
-    (re.compile(r'(?<!\w)kkht(?!\w)', re.IGNORECASE), 'khuyến khích học tập'),
-    (re.compile(r'(?<!\w)đrl(?!\w)', re.IGNORECASE), 'điểm rèn luyện'),
-    (re.compile(r'(?<!\w)ctxh(?!\w)', re.IGNORECASE), 'công tác xã hội'),
-    (re.compile(r'(?<!\w)ctsv(?!\w)', re.IGNORECASE), 'công tác sinh viên'),
-    (re.compile(r'(?<!\w)attt(?!\w)', re.IGNORECASE), 'an toàn thông tin'),
-    (re.compile(r'(?<!\w)khtc(?!\w)', re.IGNORECASE), 'kế hoạch tài chính'),
-    (re.compile(r'(?<!\w)cđr(?!\w)', re.IGNORECASE), 'chuẩn đầu ra'),
-    (re.compile(r'(?<!\w)bcs(?!\w)', re.IGNORECASE), 'ban cán sự'),
-    (re.compile(r'(?<!\w)đoàn\s+phí(?!\w)', re.IGNORECASE), 'đoàn phí'),
-    (re.compile(r'(?<!\w)vlute(?!\w)', re.IGNORECASE), 'trường'),
-)
-_SEMANTIC_FILLER_PHRASES = (
-    'làm sao để đủ',
-    'làm sao để được',
-    'làm sao để',
-    'làm thế nào để',
-    'như thế nào để',
-    'cần những gì để',
-    'bao gồm những gì',
-    'gồm những gì',
-    'là những gì',
-    'gồm các',
-    'của trường',
-    'ở trường',
-    'tại trường',
-    'cho em hỏi',
-    'cho mình hỏi',
-    'cho tôi hỏi',
-    'cho hỏi',
-    'hỏi về',
-    'vui lòng cho biết',
-    'em muốn hỏi',
-    'mình muốn hỏi',
-    'cho mình biết',
-    'giúp mình',
-    'theo quy định',
-    'vậy bạn',
-    'vậy ạ',
-    'mới nhất',
-    'hiện nay',
-    'chi tiết',
-    'cụ thể',
-    'xét cấp',
-    'bạn ơi',
-    'lucas ơi',
-    'xin hỏi',
-    'ad ơi',
-    'bot ơi',
-    'là gì',
-    'thì sao',
-    'như thế nào',
-    'xét',
-    'cấp',
-    'nhận',
-    'để',
-    'cần',
-    'có',
-    'được',
-    'nhé',
-    'ạ',
-)
-_SEMANTIC_POLARITY_TERMS = (
-    'không',
-    'chưa',
-    'dưới',
-    'trên',
-    'hơn',
-    'tối thiểu',
-    'tối đa',
-    'cấm',
-    'bị',
-)
+_SEMANTIC_POLARITY_TERMS = ("không", "chưa", "dưới", "trên", "hơn", "tối thiểu", "tối đa", "cấm", "bị")
 _SEMANTIC_POLARITY_PATTERNS = tuple(
-    (term, re.compile(rf'(?<!\w){re.escape(term)}(?!\w)', re.IGNORECASE))
+    (term, re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE))
     for term in _SEMANTIC_POLARITY_TERMS
 )
 
 
 def _resolve_existing_embedding_model(chain=None):
-    """Tái sử dụng instance vietnamese-bi-encoder đã nạp trong RAM, tuyệt đối không tạo bản sao mới."""
     if chain is not None:
         vdb = getattr(chain, "vector_db", None)
         emb = getattr(vdb, "_embedding_function", None) if vdb is not None else None
@@ -2724,43 +2259,16 @@ def _resolve_existing_embedding_model(chain=None):
             return emb
     if _GLOBAL_EMBEDDINGS is not None:
         return _GLOBAL_EMBEDDINGS
-    if _GLOBAL_VECTOR_DB is not None:
-        emb = getattr(_GLOBAL_VECTOR_DB, "_embedding_function", None)
-        if emb is not None:
-            return emb
     return get_embedding_model()
 
 
-def canonicalize_for_semantic_cache(query: str) -> str:
-    """
-    Chuẩn hóa câu truy vấn về lõi ngữ nghĩa (giữ nguyên số, mã môn/quyết định và từ phủ định/ngưỡng)
-    để nhận diện chuẩn xác paraphrase trên vietnamese-bi-encoder.
-    """
-    q = normalize_chat_slang(query or "")
-    q = unicodedata.normalize("NFC", q).lower().strip()
-    for pat, repl in _SEMANTIC_ABBREV_PATTERNS:
-        q = pat.sub(repl, q)
-    q = re.sub(r'[?!.,;:()\[\]"\'""'']+', ' ', q)
-    q = re.sub(r'\s+', ' ', q).strip()
-    for phrase in _SEMANTIC_FILLER_PHRASES:
-        q = re.sub(rf'(?<!\w){re.escape(phrase)}(?!\w)', ' ', q)
-    q = re.sub(r'\s+', ' ', q).strip()
-    return q or unicodedata.normalize("NFC", (query or "")).lower().strip()
-
-
 def extract_numeric_and_code_tokens(query: str) -> tuple:
-    """Trích xuất tập token số học, phần trăm, số quyết định và mã môn/lớp theo thứ tự chuẩn hóa."""
     norm = unicodedata.normalize("NFC", (query or "")).lower()
-    tokens = []
-    for tok in _SEMANTIC_CACHE_NUMERIC_CODE_RE.findall(norm):
-        clean_tok = tok.replace(",", ".").strip()
-        if clean_tok:
-            tokens.append(clean_tok)
+    tokens = [tok.replace(",", ".").strip() for tok in _SEMANTIC_CACHE_NUMERIC_CODE_RE.findall(norm) if tok.strip()]
     return tuple(sorted(tokens))
 
 
 def extract_polarity_signature(query: str) -> tuple:
-    """Trích xuất chữ ký phủ định và ngưỡng biên (không, chưa, dưới, trên, hơn, tối thiểu, tối đa, cấm, bị)."""
     norm = unicodedata.normalize("NFC", normalize_chat_slang(query or "")).lower()
     found = []
     for term, pat in _SEMANTIC_POLARITY_PATTERNS:
@@ -2779,9 +2287,6 @@ def _l2_normalize_vec(vec_raw) -> np.ndarray:
 
 
 def encode_queries_l2_batch(texts: list, chain=None) -> list:
-    """
-    Mã hóa theo lô các chuỗi truy vấn thành vector L2-normalized dùng chung model trong RAM.
-    """
     keys = [unicodedata.normalize("NFC", (t or "")).strip() for t in texts]
     results = [None] * len(keys)
     missing_indices = []
@@ -2829,24 +2334,11 @@ def encode_queries_l2_batch(texts: list, chain=None) -> list:
 
 
 def encode_query_l2_vector(text: str, chain=None) -> np.ndarray:
-    """
-    Mã hóa câu truy vấn thành vector L2-normalized dùng chung model trong RAM.
-    """
     return encode_queries_l2_batch([text], chain=chain)[0]
 
 
 class SemanticAnswerCache:
-    """
-    Semantic Cache LRU (tối đa 500 mục, TTL 1800s, thread-safe) dùng Cosine >= 0.95
-    kết hợp Numeric/Code Guard và Polarity Guard.
-    """
-
-    def __init__(
-        self,
-        max_size: int = 500,
-        ttl_seconds: float = 1800.0,
-        similarity_threshold: float = 0.95,
-    ):
+    def __init__(self, max_size: int = 500, ttl_seconds: float = 1800.0, similarity_threshold: float = 0.95):
         self.max_size = max_size
         self.ttl_seconds = ttl_seconds
         self.similarity_threshold = similarity_threshold
@@ -2858,142 +2350,77 @@ class SemanticAnswerCache:
             self._entries.clear()
 
     def _evict_expired_unlocked(self, now: float) -> None:
-        expired_keys = [
-            k for k, v in self._entries.items()
-            if (now - v["created_at"]) >= self.ttl_seconds
-        ]
-        for k in expired_keys:
+        expired = [k for k, v in self._entries.items() if (now - v["created_at"]) >= self.ttl_seconds]
+        for k in expired:
             self._entries.pop(k, None)
 
-    @staticmethod
-    def _build_query_features(effective_query: str, chain=None) -> dict:
-        norm_q = unicodedata.normalize("NFC", normalize_chat_slang(effective_query or "")).strip()
-        canonical_q = canonicalize_for_semantic_cache(norm_q)
-        if canonical_q == norm_q.lower():
-            raw_vec = encode_query_l2_vector(norm_q, chain=chain)
-            canon_vec = raw_vec
-        else:
-            raw_vec, canon_vec = encode_queries_l2_batch([norm_q, canonical_q], chain=chain)
-        return {
-            "norm_q": norm_q,
-            "canonical_q": canonical_q,
-            "raw_vec": raw_vec,
-            "canon_vec": canon_vec,
-            "numeric_tokens": extract_numeric_and_code_tokens(norm_q),
-            "polarity": extract_polarity_signature(norm_q),
-        }
-
     def lookup(self, effective_query: str, chain=None):
-        """
-        Tìm câu trả lời khớp ngữ nghĩa đạt đồng thời cả 3 màng lọc an toàn:
-        1) Cosine Similarity >= 0.95 (so cả vector chuẩn hóa lõi ngữ nghĩa và vector câu gốc)
-        2) Khớp tuyệt đối tập token số & mã học phần/quyết định
-        3) Khớp tuyệt đối chữ ký phủ định / ngưỡng biên
-        """
-        norm_q_fast = unicodedata.normalize("NFC", normalize_chat_slang(effective_query or "")).strip()
-        if not norm_q_fast:
+        norm_q = unicodedata.normalize("NFC", normalize_chat_slang(effective_query or "")).strip()
+        if not norm_q:
             return None
-        fast_num = extract_numeric_and_code_tokens(norm_q_fast)
-        fast_pol = extract_polarity_signature(norm_q_fast)
-
+        num_sig = extract_numeric_and_code_tokens(norm_q)
+        pol_sig = extract_polarity_signature(norm_q)
         now = time.time()
         with self._lock:
             self._evict_expired_unlocked(now)
             if not self._entries:
                 return None
-            if not any(
-                e["numeric_tokens"] == fast_num and e["polarity"] == fast_pol
-                for e in self._entries.values()
-            ):
+            if not any(e["numeric_tokens"] == num_sig and e["polarity"] == pol_sig for e in self._entries.values()):
                 return None
 
-        features = self._build_query_features(effective_query, chain=chain)
-        now = time.time()
-
+        q_vec = encode_query_l2_vector(norm_q, chain=chain)
         with self._lock:
-            self._evict_expired_unlocked(now)
-            if not self._entries:
-                return None
-
             best_key = None
             best_score = -1.0
             best_payload = None
-
-            q_num = features["numeric_tokens"]
-            q_pol = features["polarity"]
-            q_raw_vec = features["raw_vec"]
-            q_canon_vec = features["canon_vec"]
-
             for key, entry in list(self._entries.items()):
-                # Màng lọc 2: Numeric & Identifier Guard
-                if entry["numeric_tokens"] != q_num:
+                if entry["numeric_tokens"] != num_sig or entry["polarity"] != pol_sig:
                     continue
-                # Màng lọc 3: Negation & Polarity Guard
-                if entry["polarity"] != q_pol:
-                    continue
-
-                # Màng lọc 1: Cosine Similarity via dot product of L2 vectors
-                e_raw = entry["raw_vec"]
-                e_canon = entry["canon_vec"]
-                sim_raw = float(np.dot(q_raw_vec, e_raw)) if q_raw_vec.shape == e_raw.shape else 0.0
-                sim_canon = float(np.dot(q_canon_vec, e_canon)) if q_canon_vec.shape == e_canon.shape else 0.0
-                sim_score = max(sim_raw, sim_canon)
-
+                e_vec = entry["raw_vec"]
+                sim_score = float(np.dot(q_vec, e_vec)) if q_vec.shape == e_vec.shape else 0.0
                 if sim_score >= self.similarity_threshold and sim_score > best_score:
                     best_score = sim_score
                     best_key = key
                     best_payload = entry["payload"]
-
             if best_key is not None and best_payload is not None:
                 self._entries.move_to_end(best_key)
-                result = dict(best_payload)
-                result["semantic_similarity"] = round(best_score, 4)
-                return result
-
+                res = dict(best_payload)
+                res["semantic_similarity"] = round(best_score, 4)
+                return res
         return None
 
     def store(self, effective_query: str, payload: dict, chain=None) -> bool:
-        """
-        Chỉ lưu kết quả đã đối soát thành công (verified=True, is_refusal=False, không lỗi API).
-        """
         if not isinstance(payload, dict):
             return False
-        if not payload.get("verified", False) or payload.get("is_refusal", False):
+        if not payload.get("verified", False) or payload.get("is_refusal", False) or payload.get("api_error", False):
             return False
-        if payload.get("api_error", False):
+        ans = (payload.get("answer") or "").strip()
+        if not ans or ans == REFUSAL_MESSAGE or ans == FRIENDLY_ERROR_MESSAGE:
             return False
-
-        answer_text = (payload.get("answer") or "").strip()
-        if not answer_text or answer_text == REFUSAL_MESSAGE or answer_text == FRIENDLY_ERROR_MESSAGE:
+        norm_q = unicodedata.normalize("NFC", normalize_chat_slang(effective_query or "")).strip()
+        if not norm_q:
             return False
-
-        features = self._build_query_features(effective_query, chain=chain)
-        cache_key = features["norm_q"].lower()
-        if not cache_key:
-            return False
-
+        vec = encode_query_l2_vector(norm_q, chain=chain)
         now = time.time()
         stored_payload = {
-            "answer": payload.get("answer", ""),
+            "answer": ans,
             "sources": list(payload.get("sources", []) or []),
-            "contact": payload.get("contact"),
+            "contact": None,
             "followups": list(payload.get("followups", []) or []),
             "verified": True,
             "is_refusal": False,
         }
-
         with self._lock:
             self._evict_expired_unlocked(now)
-            self._entries[cache_key] = {
+            k_low = norm_q.lower()
+            self._entries[k_low] = {
                 "created_at": now,
-                "canonical_q": features["canonical_q"],
-                "raw_vec": features["raw_vec"],
-                "canon_vec": features["canon_vec"],
-                "numeric_tokens": features["numeric_tokens"],
-                "polarity": features["polarity"],
+                "raw_vec": vec,
+                "numeric_tokens": extract_numeric_and_code_tokens(norm_q),
+                "polarity": extract_polarity_signature(norm_q),
                 "payload": stored_payload,
             }
-            self._entries.move_to_end(cache_key)
+            self._entries.move_to_end(k_low)
             while len(self._entries) > self.max_size:
                 self._entries.popitem(last=False)
         return True
@@ -3004,28 +2431,19 @@ _GLOBAL_SEMANTIC_CACHE = None
 
 
 def get_semantic_cache() -> SemanticAnswerCache:
-    """Trả về singleton SemanticAnswerCache dùng chung cho API và Streamlit."""
     global _GLOBAL_SEMANTIC_CACHE
     if _GLOBAL_SEMANTIC_CACHE is not None:
         return _GLOBAL_SEMANTIC_CACHE
     with _GLOBAL_SEMANTIC_CACHE_LOCK:
         if _GLOBAL_SEMANTIC_CACHE is None:
-            _GLOBAL_SEMANTIC_CACHE = SemanticAnswerCache(
-                max_size=500,
-                ttl_seconds=1800.0,
-                similarity_threshold=0.95,
-            )
+            _GLOBAL_SEMANTIC_CACHE = SemanticAnswerCache(max_size=500, ttl_seconds=1800.0, similarity_threshold=0.95)
     return _GLOBAL_SEMANTIC_CACHE
 
 
+# =======================================================
+# ROTATING RESILIENT LLM HỖ TRỢ ĐỔI MODEL ĐỘNG TỨC THÌ
+# =======================================================
 class RotatingResilientLLM:
-    """
-    Lớp bọc LLM với Groq LPU làm Engine xử lý chính (Tier 1):
-    - TẦNG 1 (Mặc định): Groq API (xoay vòng tự động + giữ ấm client cache) - sinh chữ tốc độ cao.
-    - TẦNG 2 (Dự phòng 1): Local LLM (LM Studio - http://127.0.0.1:1234/v1, model qwen/qwen3.5-4b).
-    - TẦNG 2 (Dự phòng 2): Gemini (chỉ gọi nếu có key 'AIzaSy...' hợp lệ).
-    - TẦNG 3: Báo lỗi quá tải an toàn (429 RESOURCE_EXHAUSTED).
-    """
     def __init__(
         self,
         local_llm,
@@ -3033,40 +2451,54 @@ class RotatingResilientLLM:
         max_output_tokens: int = 2048,
         temperature: float = 0.0,
         preferred_model: str | None = None,
+        pin_preferred: bool = False,
         groq_timeout_sec: float | None = None,
-        local_timeout_sec: float = 5.0,
-        gemini_timeout_sec: float = 5.0,
-        total_thinking_budget_sec: float = 15.0,
+        local_timeout_sec: float = 60.0,
+        gemini_timeout_sec: float = 6.0,
+        total_thinking_budget_sec: float = 18.0,
     ):
         self.local_llm = local_llm
         self.groq_llm = groq_llm
         self.max_output_tokens = max_output_tokens
         self.temperature = temperature
         self.preferred_model = preferred_model
+        self.pin_preferred = pin_preferred
         self.groq_timeout_sec = groq_timeout_sec
         self.local_timeout_sec = float(local_timeout_sec)
         self.gemini_timeout_sec = float(gemini_timeout_sec)
         self.total_thinking_budget_sec = float(total_thinking_budget_sec)
         self._cloud_clients = {}
         self._models_lock = threading.Lock()
-        self._groq_models = [
+        self._base_groq_models = [
             "openai/gpt-oss-120b",
             "qwen/qwen3-32b",
-            "openai/gpt-oss-20b",
             "llama-3.3-70b-versatile",
+            "openai/gpt-oss-20b",
             "llama-3.1-8b-instant",
         ]
-        self._dead_groq_models = _DEAD_GROQ_MODELS
-        self._cooldown_groq_models = _COOLDOWN_GROQ_MODELS
+        self._groq_models = list(self._base_groq_models)
+        if preferred_model:
+            self.set_active_model(preferred_model)
+
+    def set_active_model(self, model_id: str):
+        with self._models_lock:
+            self.preferred_model = model_id
+            if model_id in self._groq_models:
+                self._groq_models.remove(model_id)
+                self._groq_models.insert(0, model_id)
+
+    def _effective_active_model(self) -> str:
+        if self.pin_preferred and self.preferred_model:
+            return self.preferred_model
+        return get_active_model_id()
 
     def _effective_groq_timeout(self) -> float:
         if self.groq_timeout_sec is not None:
             return float(self.groq_timeout_sec)
-        return 4.0 if int(self.max_output_tokens) <= 200 else 6.5
+        return 4.5 if int(self.max_output_tokens) <= 200 else 8.5
 
     @staticmethod
     def _call_with_timeout(fn, timeout_sec: float):
-        """Thực thi lời gọi đồng bộ với giới hạn thời gian cứng để chặn treo vô hạn."""
         result_q: queue.Queue = queue.Queue(maxsize=1)
 
         def _runner():
@@ -3078,7 +2510,7 @@ class RotatingResilientLLM:
         t = threading.Thread(target=_runner, daemon=True)
         t.start()
         try:
-            kind, val = result_q.get(timeout=max(0.01, float(timeout_sec)))
+            kind, val = result_q.get(timeout=max(0.05, float(timeout_sec)))
         except queue.Empty:
             raise TimeoutError(f"LLM invoke timed out after {timeout_sec}s")
         if kind == "err":
@@ -3087,7 +2519,6 @@ class RotatingResilientLLM:
 
     @staticmethod
     def _iter_with_timeout(stream_factory, first_chunk_timeout: float, idle_chunk_timeout: float):
-        """Bao bọc stream generator với timeout riêng cho token đầu tiên và thời gian nhàn rỗi giữa các chunk."""
         chunk_q: queue.Queue = queue.Queue()
         stop_evt = threading.Event()
 
@@ -3108,9 +2539,9 @@ class RotatingResilientLLM:
             while True:
                 wait_s = first_chunk_timeout if not seen_first else idle_chunk_timeout
                 try:
-                    kind, val = chunk_q.get(timeout=max(0.01, float(wait_s)))
+                    kind, val = chunk_q.get(timeout=max(0.05, float(wait_s)))
                 except queue.Empty:
-                    raise TimeoutError(f"LLM stream timed out waiting after {wait_s}s")
+                    raise TimeoutError(f"LLM stream timed out after {wait_s}s")
                 if kind == "done":
                     return
                 if kind == "err":
@@ -3126,32 +2557,30 @@ class RotatingResilientLLM:
                 self._cloud_clients[api_key] = ChatGoogleGenerativeAI(
                     model="gemini-2.5-flash",
                     google_api_key=api_key,
-                    max_retries=0,        # Tắt hoàn toàn cơ chế tự động thử lại của LangChain
-                    request_timeout=4,    # Ngắt kết nối nhanh trong 4 giây nếu mạng bị nghẽn
+                    max_retries=0,
+                    request_timeout=5,
                     temperature=self.temperature,
                     max_output_tokens=self.max_output_tokens,
-                    streaming=True
+                    streaming=True,
                 )
             return self._cloud_clients[api_key]
 
-    def _get_groq_client(self, model_name: str = "openai/gpt-oss-120b", temperature: float | None = None, max_tokens: int | None = None):
+    def _get_groq_client(self, model_name: str):
         groq_api_key = get_groq_api_key()
         if not groq_api_key:
             return None
-        temp = self.temperature if temperature is None else temperature
-        mtok = self.max_output_tokens if max_tokens is None else max_tokens
         timeout_sec = self._effective_groq_timeout()
         is_gpt_oss = "gpt-oss" in model_name
-        effective_mtok = max(int(mtok), 600 if int(mtok) <= 200 else 2500) if is_gpt_oss else int(mtok)
+        effective_mtok = max(int(self.max_output_tokens), 600 if int(self.max_output_tokens) <= 200 else 2500) if is_gpt_oss else int(self.max_output_tokens)
         extra_kwargs = {"reasoning_effort": "low"} if is_gpt_oss else {}
-        cache_key = (groq_api_key, model_name, float(temp), effective_mtok, is_gpt_oss, timeout_sec)
+        cache_key = (groq_api_key, model_name, float(self.temperature), effective_mtok, is_gpt_oss, timeout_sec)
         with _GROQ_STATE_LOCK:
             client = _GROQ_CLIENTS_CACHE.get(cache_key)
             if client is None:
                 client = ChatGroq(
                     api_key=groq_api_key,
                     model_name=model_name,
-                    temperature=temp,
+                    temperature=self.temperature,
                     max_tokens=effective_mtok,
                     max_retries=0,
                     request_timeout=timeout_sec,
@@ -3160,14 +2589,7 @@ class RotatingResilientLLM:
                 _GROQ_CLIENTS_CACHE[cache_key] = client
             return client
 
-    def _promote_groq_model(self, groq_model: str):
-        with self._models_lock:
-            if groq_model in self._groq_models and groq_model != self._groq_models[0]:
-                self._groq_models.remove(groq_model)
-                self._groq_models.insert(0, groq_model)
-
     def _handle_groq_error(self, groq_model: str, err: Exception):
-        """Phân loại lỗi Groq, gắn cooldown 45s cho model chạm trần 429 và xoay vòng tức thì (0ms)."""
         err_msg = str(err).lower()
         if any(tok in err_msg for tok in ("not_found", "does not exist", "404", "decommissioned", "model_not_found")):
             with _GROQ_STATE_LOCK:
@@ -3176,668 +2598,358 @@ class RotatingResilientLLM:
         if any(tok in err_msg for tok in ("429", "rate_limit", "rate limit", "too many requests", "timeout", "timed out")):
             with _GROQ_STATE_LOCK:
                 _COOLDOWN_GROQ_MODELS[groq_model] = time.time() + 4.0
-            with self._models_lock:
-                if groq_model in self._groq_models:
-                    self._groq_models.remove(groq_model)
-                    self._groq_models.append(groq_model)
 
-    def _get_candidate_groq_models(self, prioritize_fast: bool = False) -> list[str]:
-        """Lọc bỏ các model đã chết (404) hoặc đang trong thời gian cooldown ngắn do 429 TPM."""
+    def _get_ordered_groq_candidates(self, active_model: str) -> list[str]:
         now = time.time()
         with _GROQ_STATE_LOCK:
-            for m_expired in [m for m, until in _COOLDOWN_GROQ_MODELS.items() if until <= now]:
-                _COOLDOWN_GROQ_MODELS.pop(m_expired, None)
-            dead_snapshot = set(_DEAD_GROQ_MODELS)
-            cooldown_snapshot = dict(_COOLDOWN_GROQ_MODELS)
+            for m_exp in [m for m, until in _COOLDOWN_GROQ_MODELS.items() if until <= now]:
+                _COOLDOWN_GROQ_MODELS.pop(m_exp, None)
+            dead_snap = set(_DEAD_GROQ_MODELS)
+            cool_snap = dict(_COOLDOWN_GROQ_MODELS)
 
         with self._models_lock:
-            models_snapshot = list(self._groq_models)
+            ordered = list(self._groq_models)
 
-        candidates = [
-            m for m in models_snapshot
-            if m not in dead_snapshot and cooldown_snapshot.get(m, 0.0) <= now
-        ]
-        if not candidates:
-            time.sleep(1.0)
-            candidates = sorted(
-                [m for m in models_snapshot if m not in dead_snapshot],
-                key=lambda m: cooldown_snapshot.get(m, 0.0),
-            )
-        if prioritize_fast:
-            for fast_model in ("openai/gpt-oss-20b", "openai/gpt-oss-120b", "llama-3.1-8b-instant"):
-                if fast_model in candidates:
-                    candidates.remove(fast_model)
-                    candidates.insert(0, fast_model)
-            if self.preferred_model and self.preferred_model not in dead_snapshot and cooldown_snapshot.get(self.preferred_model, 0.0) <= now:
-                if self.preferred_model in candidates:
-                    candidates.remove(self.preferred_model)
-                candidates.insert(0, self.preferred_model)
-        return candidates
+        if active_model in ordered:
+            ordered.remove(active_model)
+            ordered.insert(0, active_model)
+        elif active_model not in ("local-lm-studio", "gemini-2.5-flash"):
+            ordered.insert(0, active_model)
+
+        ready = [m for m in ordered if m not in dead_snap and cool_snap.get(m, 0.0) <= now]
+        if not ready:
+            ready = [m for m in ordered if m not in dead_snap]
+        return ready
 
     @staticmethod
     def _is_local_lm_available(host: str = "127.0.0.1", port: int = 1234, timeout: float = 0.15) -> bool:
-        """Kiểm tra nhanh cổng LM Studio trước khi gọi để bỏ qua ngay (< 1ms) nếu đã tắt."""
         try:
             with socket.create_connection((host, port), timeout=timeout):
                 return True
         except OSError:
             return False
 
+    @staticmethod
+    def _truncate_prompt_text_for_local(text: str, max_chunks: int = 3) -> str:
+        """
+        Tự động cắt gọn danh sách ngữ cảnh đưa vào prompt xuống tối đa 3–4 chunks đầu tiên
+        bất cứ khi nào luồng thực thi đi vào local-lm-studio (kể cả chọn trực tiếp lẫn fallback từ cloud),
+        giúp bước prefill trên CPU hoàn tất nhanh trong ~15–25s, không chạm trần timeout 60s.
+        """
+        if not isinstance(text, str) or max_chunks < 1:
+            return text
+        ctx_marker = "[Tài liệu tham khảo]:\n"
+        q_marker = "\n\nCâu hỏi:"
+        idx_ctx = text.find(ctx_marker)
+        idx_q = text.find(q_marker, idx_ctx + len(ctx_marker)) if idx_ctx != -1 else -1
+        if idx_ctx == -1 or idx_q == -1:
+            return text
+        prefix = text[: idx_ctx + len(ctx_marker)]
+        ctx_body = text[idx_ctx + len(ctx_marker) : idx_q].strip()
+        suffix = text[idx_q:]
+        if not ctx_body:
+            return text
+        chunk_blocks = re.split(r"\n+(?=---\s*\[TÀI LIỆU:)", ctx_body)
+        if len(chunk_blocks) <= 1 and "\n\n---\n\n" in ctx_body:
+            chunk_blocks = ctx_body.split("\n\n---\n\n")
+        if len(chunk_blocks) <= max_chunks:
+            return text
+        trimmed_ctx = "\n\n".join(b.strip() for b in chunk_blocks[:max_chunks] if b.strip())
+        return f"{prefix}{trimmed_ctx}{suffix}"
+
+    @classmethod
+    def _prepare_local_prompt(cls, prompt, active_model: str):
+        max_chunks = (
+            LOCAL_LLM_MAX_CHUNKS_DIRECT
+            if active_model == "local-lm-studio"
+            else LOCAL_LLM_MAX_CHUNKS_FALLBACK
+        )
+        if isinstance(prompt, str):
+            return cls._truncate_prompt_text_for_local(prompt, max_chunks=max_chunks)
+        if hasattr(prompt, "to_string") and callable(prompt.to_string):
+            return cls._truncate_prompt_text_for_local(prompt.to_string(), max_chunks=max_chunks)
+        if isinstance(prompt, list):
+            trimmed_msgs = []
+            for msg in prompt:
+                if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                    trimmed_msgs.append({
+                        **msg,
+                        "content": cls._truncate_prompt_text_for_local(msg["content"], max_chunks=max_chunks),
+                    })
+                elif hasattr(msg, "content") and isinstance(msg.content, str) and hasattr(msg, "model_copy"):
+                    trimmed_msgs.append(
+                        msg.model_copy(
+                            update={"content": cls._truncate_prompt_text_for_local(msg.content, max_chunks=max_chunks)}
+                        )
+                    )
+                else:
+                    trimmed_msgs.append(msg)
+            return trimmed_msgs
+        return prompt
+
+    def _provider_order(self, active_model: str) -> list[str]:
+        if active_model == "local-lm-studio":
+            return ["local", "groq", "gemini"]
+        if active_model == "gemini-2.5-flash":
+            return ["gemini", "groq", "local"]
+        return ["groq", "local", "gemini"]
+
     def invoke(self, prompt, *args, **kwargs):
         global _CURRENT_KEY_INDEX
-        groq_err = None
-        local_err = None
-        gemini_err = None
+        active_model = self._effective_active_model()
+        groq_err, local_err, gemini_err = None, None, None
         budget_start = time.monotonic()
 
-        # TẦNG 1 (Engine chính): Ưu tiên gọi trực tiếp Groq LPU ngay từ đầu
-        print("[LLM ENGINE] Đang tạo phản hồi qua Groq LPU...")
-        candidate_models = self._get_candidate_groq_models(
-            prioritize_fast=bool(self.max_output_tokens <= 200 or self.preferred_model)
-        )
-        groq_timeout = self._effective_groq_timeout()
+        for provider in self._provider_order(active_model):
+            if provider == "groq":
+                for groq_model in self._get_ordered_groq_candidates(active_model):
+                    if (time.monotonic() - budget_start) >= self.total_thinking_budget_sec:
+                        break
+                    try:
+                        client = self._get_groq_client(groq_model)
+                        if client is None:
+                            continue
+                        resp = self._call_with_timeout(
+                            lambda: client.invoke(prompt, *args, **kwargs),
+                            timeout_sec=self._effective_groq_timeout(),
+                        )
+                        if getattr(resp, "content", str(resp)).strip():
+                            return resp
+                    except Exception as g_err:
+                        groq_err = g_err
+                        self._handle_groq_error(groq_model, g_err)
+            elif provider == "local":
+                if not self._is_local_lm_available():
+                    local_err = ConnectionRefusedError("LM Studio 127.0.0.1:1234 offline")
+                else:
+                    try:
+                        local_prompt = self._prepare_local_prompt(prompt, active_model)
+                        resp = self._call_with_timeout(
+                            lambda: self.local_llm.invoke(local_prompt, *args, **kwargs),
+                            timeout_sec=self.local_timeout_sec,
+                        )
+                        if getattr(resp, "content", str(resp)).strip():
+                            return resp
+                    except Exception as l_err:
+                        local_err = l_err
+            elif provider == "gemini":
+                valid_keys = get_all_google_api_keys()
+                if valid_keys:
+                    with _GROQ_STATE_LOCK:
+                        start_idx = _CURRENT_KEY_INDEX % len(valid_keys)
+                        _CURRENT_KEY_INDEX = (start_idx + 1) % len(valid_keys)
+                    for offset in range(len(valid_keys)):
+                        api_key = valid_keys[(start_idx + offset) % len(valid_keys)]
+                        try:
+                            client = self._get_cloud_client(api_key)
+                            resp = self._call_with_timeout(
+                                lambda: client.invoke(prompt, *args, **kwargs),
+                                timeout_sec=self.gemini_timeout_sec,
+                            )
+                            if getattr(resp, "content", str(resp)).strip():
+                                return resp
+                        except Exception as c_err:
+                            gemini_err = c_err
 
-        for groq_model in candidate_models:
-            if (time.monotonic() - budget_start) >= self.total_thinking_budget_sec:
-                groq_err = TimeoutError(f"Groq tier budget exceeded ({self.total_thinking_budget_sec}s)")
-                break
-            try:
-                groq_client = self._get_groq_client(model_name=groq_model)
-                if groq_client is None:
-                    continue
-                groq_resp = self._call_with_timeout(
-                    lambda: groq_client.invoke(prompt, *args, **kwargs),
-                    timeout_sec=groq_timeout,
-                )
-                groq_content = getattr(groq_resp, "content", str(groq_resp))
-                if groq_content and str(groq_content).strip():
-                    if self.max_output_tokens > 200:
-                        self._promote_groq_model(groq_model)
-                    return groq_resp
-            except Exception as g_err:
-                groq_err = g_err
-                self._handle_groq_error(groq_model, g_err)
-                continue
-
-        # TẦNG 2 (Dự phòng 1): Chuyển tiếp sang Local LM Studio (Qwen 4B)
-        if not self._is_local_lm_available():
-            local_err = ConnectionRefusedError("Local LM Studio (127.0.0.1:1234) is unreachable")
-            print("[FAILOVER] Cổng Local LM Studio (127.0.0.1:1234) đóng -> Bỏ qua ngay sang dự phòng Cloud...")
-        else:
-            try:
-                print("[FAILOVER] Groq không khả dụng -> Chuyển sang Local LM Studio (qwen/qwen3.5-4b)...")
-                local_resp = self._call_with_timeout(
-                    lambda: self.local_llm.invoke(prompt, *args, **kwargs),
-                    timeout_sec=self.local_timeout_sec,
-                )
-                local_content = getattr(local_resp, "content", str(local_resp))
-                if local_content and str(local_content).strip():
-                    return local_resp
-            except Exception as l_err:
-                local_err = l_err
-
-        # TẦNG 2 (Dự phòng 2): Gọi Gemini nếu có key 'AIzaSy' hợp lệ
-        valid_gemini_keys = get_all_google_api_keys()
-        if valid_gemini_keys:
-            print("[FAILOVER] Local LM Studio không khả dụng -> Chuyển sang dự phòng Gemini...")
-            num_keys = len(valid_gemini_keys)
-            with _GROQ_STATE_LOCK:
-                start_idx = _CURRENT_KEY_INDEX % num_keys
-                _CURRENT_KEY_INDEX = (start_idx + 1) % num_keys
-
-            for offset in range(num_keys):
-                current_idx = (start_idx + offset) % num_keys
-                api_key = valid_gemini_keys[current_idx]
-                try:
-                    client = self._get_cloud_client(api_key)
-                    response = self._call_with_timeout(
-                        lambda: client.invoke(prompt, *args, **kwargs),
-                        timeout_sec=self.gemini_timeout_sec,
-                    )
-                    content = getattr(response, "content", str(response))
-                    if content and str(content).strip():
-                        if offset > 0:
-                            with _GROQ_STATE_LOCK:
-                                _CURRENT_KEY_INDEX = (current_idx + 1) % num_keys
-                        return response
-                except Exception as cloud_err:
-                    gemini_err = cloud_err
-                    continue
-
-        # TẦNG 3: Tất cả đều lỗi -> ném lỗi 429 RESOURCE_EXHAUSTED để app.py hiển thị RATE_LIMIT_MESSAGE
-        err_detail = f"Groq: {groq_err} | Local: {local_err} | Gemini: {gemini_err}"
-        raise RuntimeError(f"429 RESOURCE_EXHAUSTED: {err_detail}") from (groq_err or local_err or gemini_err)
+        raise RuntimeError(f"429 RESOURCE_EXHAUSTED: Groq={groq_err} | Local={local_err} | Gemini={gemini_err}")
 
     def stream(self, prompt, *args, **kwargs):
         global _CURRENT_KEY_INDEX
-        groq_err = None
-        local_err = None
-        gemini_err = None
+        active_model = self._effective_active_model()
+        groq_err, local_err, gemini_err = None, None, None
         budget_start = time.monotonic()
 
-        # TẦNG 1 (Engine chính): Ưu tiên gọi trực tiếp Groq LPU ngay từ đầu
-        print("[LLM ENGINE] Đang tạo phản hồi qua Groq LPU...")
-        candidate_models = self._get_candidate_groq_models(prioritize_fast=False)
-        groq_timeout = self._effective_groq_timeout()
-        for groq_model in candidate_models:
-            if (time.monotonic() - budget_start) >= self.total_thinking_budget_sec:
-                groq_err = TimeoutError(f"Groq stream budget exceeded ({self.total_thinking_budget_sec}s)")
-                break
-            yielded_groq = False
-            try:
-                groq_client = self._get_groq_client(model_name=groq_model)
-                if groq_client is None:
-                    continue
-                for chunk in self._iter_with_timeout(
-                    lambda: groq_client.stream(prompt, *args, **kwargs),
-                    first_chunk_timeout=groq_timeout,
-                    idle_chunk_timeout=max(groq_timeout, 8.0),
-                ):
-                    chunk_text = getattr(chunk, "content", str(chunk))
-                    if chunk_text:
-                        yielded_groq = True
-                        yield chunk
-                if yielded_groq:
-                    self._promote_groq_model(groq_model)
-                    return
-                continue
-            except Exception as g_err:
-                groq_err = g_err
-                if yielded_groq:
-                    yield f"\n\n{STREAM_INTERRUPTED_NOTICE}"
-                    return
-                self._handle_groq_error(groq_model, g_err)
-                continue
+        for provider in self._provider_order(active_model):
+            if provider == "groq":
+                groq_timeout = self._effective_groq_timeout()
+                for groq_model in self._get_ordered_groq_candidates(active_model):
+                    if (time.monotonic() - budget_start) >= self.total_thinking_budget_sec:
+                        break
+                    yielded = False
+                    try:
+                        client = self._get_groq_client(groq_model)
+                        if client is None:
+                            continue
+                        for chunk in self._iter_with_timeout(
+                            lambda: client.stream(prompt, *args, **kwargs),
+                            first_chunk_timeout=groq_timeout,
+                            idle_chunk_timeout=max(groq_timeout, 8.0),
+                        ):
+                            if getattr(chunk, "content", str(chunk)):
+                                yielded = True
+                                yield chunk
+                        if yielded:
+                            return
+                    except Exception as g_err:
+                        groq_err = g_err
+                        if yielded:
+                            yield f"\n\n{STREAM_INTERRUPTED_NOTICE}"
+                            return
+                        self._handle_groq_error(groq_model, g_err)
+            elif provider == "local":
+                if not self._is_local_lm_available():
+                    local_err = ConnectionRefusedError("LM Studio 127.0.0.1:1234 offline")
+                else:
+                    yielded = False
+                    try:
+                        local_prompt = self._prepare_local_prompt(prompt, active_model)
+                        for chunk in self._iter_with_timeout(
+                            lambda: self.local_llm.stream(local_prompt, *args, **kwargs),
+                            first_chunk_timeout=self.local_timeout_sec,
+                            idle_chunk_timeout=max(self.local_timeout_sec, 8.0),
+                        ):
+                            if getattr(chunk, "content", str(chunk)):
+                                yielded = True
+                                yield chunk
+                        if yielded:
+                            return
+                    except Exception as l_err:
+                        local_err = l_err
+                        if yielded:
+                            yield f"\n\n{STREAM_INTERRUPTED_NOTICE}"
+                            return
+            elif provider == "gemini":
+                valid_keys = get_all_google_api_keys()
+                if valid_keys:
+                    with _GROQ_STATE_LOCK:
+                        start_idx = _CURRENT_KEY_INDEX % len(valid_keys)
+                        _CURRENT_KEY_INDEX = (start_idx + 1) % len(valid_keys)
+                    for offset in range(len(valid_keys)):
+                        api_key = valid_keys[(start_idx + offset) % len(valid_keys)]
+                        yielded = False
+                        try:
+                            client = self._get_cloud_client(api_key)
+                            for chunk in self._iter_with_timeout(
+                                lambda: client.stream(prompt, *args, **kwargs),
+                                first_chunk_timeout=self.gemini_timeout_sec,
+                                idle_chunk_timeout=max(self.gemini_timeout_sec, 8.0),
+                            ):
+                                if getattr(chunk, "content", str(chunk)):
+                                    yielded = True
+                                    yield chunk
+                            if yielded:
+                                return
+                        except Exception as c_err:
+                            gemini_err = c_err
+                            if yielded:
+                                yield f"\n\n{STREAM_INTERRUPTED_NOTICE}"
+                                return
 
-        # TẦNG 2 (Dự phòng 1): Chuyển tiếp sang Local LM Studio (Qwen 4B)
-        yielded_local = False
-        if not self._is_local_lm_available():
-            local_err = ConnectionRefusedError("Local LM Studio (127.0.0.1:1234) is unreachable")
-            print("[FAILOVER] Cổng Local LM Studio (127.0.0.1:1234) đóng -> Bỏ qua ngay sang dự phòng Cloud...")
-        else:
-            try:
-                print("[FAILOVER] Groq không khả dụng -> Chuyển sang Local LM Studio (qwen/qwen3.5-4b)...")
-                for chunk in self._iter_with_timeout(
-                    lambda: self.local_llm.stream(prompt, *args, **kwargs),
-                    first_chunk_timeout=self.local_timeout_sec,
-                    idle_chunk_timeout=max(self.local_timeout_sec, 8.0),
-                ):
-                    chunk_text = getattr(chunk, "content", str(chunk))
-                    if chunk_text:
-                        yielded_local = True
-                        yield chunk
-                if yielded_local:
-                    return
-                resp = self._call_with_timeout(
-                    lambda: self.local_llm.invoke(prompt, *args, **kwargs),
-                    timeout_sec=self.local_timeout_sec,
-                )
-                if getattr(resp, "content", ""):
-                    yield resp
-                    return
-            except Exception as l_err:
-                local_err = l_err
-                if yielded_local:
-                    yield f"\n\n{STREAM_INTERRUPTED_NOTICE}"
-                    return
-
-        # TẦNG 2 (Dự phòng 2): Gọi Gemini nếu có key 'AIzaSy' hợp lệ
-        valid_gemini_keys = get_all_google_api_keys()
-        if valid_gemini_keys:
-            print("[FAILOVER] Local LM Studio không khả dụng -> Chuyển sang dự phòng Gemini...")
-            num_keys = len(valid_gemini_keys)
-            with _GROQ_STATE_LOCK:
-                start_idx = _CURRENT_KEY_INDEX % num_keys
-                _CURRENT_KEY_INDEX = (start_idx + 1) % num_keys
-
-            for offset in range(num_keys):
-                current_idx = (start_idx + offset) % num_keys
-                api_key = valid_gemini_keys[current_idx]
-                yielded_from_this_key = False
-                try:
-                    client = self._get_cloud_client(api_key)
-                    for chunk in self._iter_with_timeout(
-                        lambda: client.stream(prompt, *args, **kwargs),
-                        first_chunk_timeout=self.gemini_timeout_sec,
-                        idle_chunk_timeout=max(self.gemini_timeout_sec, 8.0),
-                    ):
-                        chunk_text = getattr(chunk, "content", str(chunk))
-                        if chunk_text:
-                            yielded_from_this_key = True
-                            if offset > 0:
-                                with _GROQ_STATE_LOCK:
-                                    _CURRENT_KEY_INDEX = (current_idx + 1) % num_keys
-                            yield chunk
-                    if yielded_from_this_key:
-                        return
-                except Exception as cloud_err:
-                    gemini_err = cloud_err
-                    if not yielded_from_this_key:
-                        continue
-                    yield f"\n\n{STREAM_INTERRUPTED_NOTICE}"
-                    return
-
-        # TẦNG 3: Tất cả đều lỗi -> ném lỗi 429 RESOURCE_EXHAUSTED để app.py hiển thị RATE_LIMIT_MESSAGE
-        err_detail = f"Groq: {groq_err} | Local: {local_err} | Gemini: {gemini_err}"
-        raise RuntimeError(f"429 RESOURCE_EXHAUSTED: {err_detail}") from (groq_err or local_err or gemini_err)
+        raise RuntimeError(f"429 RESOURCE_EXHAUSTED: Groq={groq_err} | Local={local_err} | Gemini={gemini_err}")
 
 
-def get_llm(temperature: float = 0.0, max_output_tokens: int = 2048, preferred_model: str | None = None):
-    groq_api_key = get_groq_api_key()
-    groq_llm = None
-    if groq_api_key:
-        groq_llm = ChatGroq(
-            api_key=groq_api_key,
-            model_name=preferred_model or "openai/gpt-oss-120b",
-            temperature=temperature,
-            max_tokens=max_output_tokens,
-            max_retries=0,
-            request_timeout=4.5 if int(max_output_tokens) <= 200 else 6.5
-        )
-
+def get_llm(
+    temperature: float = 0.0,
+    max_output_tokens: int = 2048,
+    preferred_model: str | None = None,
+    pin_preferred: bool = False,
+):
+    global _GLOBAL_LLM
+    target_model = preferred_model or get_active_model_id()
     local_llm = ChatOpenAI(
         base_url="http://127.0.0.1:1234/v1",
         api_key="not-needed",
         model="qwen/qwen3.5-4b",
         temperature=0.0,
-        max_tokens=min(800, max_output_tokens),
+        max_tokens=min(1024, max_output_tokens),
         max_retries=0,
-        request_timeout=8,
+        request_timeout=httpx.Timeout(60.0, connect=5.0, read=60.0),
         streaming=(max_output_tokens > 200),
-        extra_body={"reasoning_effort": "none"}
+        extra_body={"reasoning_effort": "none"},
     )
-    return RotatingResilientLLM(
+    llm_inst = RotatingResilientLLM(
         local_llm=local_llm,
-        groq_llm=groq_llm,
+        groq_llm=None,
         max_output_tokens=max_output_tokens,
         temperature=temperature,
-        preferred_model=preferred_model
+        preferred_model=target_model,
+        pin_preferred=pin_preferred,
     )
+    if not pin_preferred and max_output_tokens >= 1024:
+        _GLOBAL_LLM = llm_inst
+    return llm_inst
 
 
 @st.cache_resource(show_spinner=False)
 def get_rewriter_llm():
-    """Khởi tạo và cache LLM tốc độ cao dành riêng cho bước viết lại câu hỏi nối tiếp."""
     global _GLOBAL_REWRITER_LLM
     if _GLOBAL_REWRITER_LLM is not None:
         return _GLOBAL_REWRITER_LLM
-    _GLOBAL_REWRITER_LLM = get_llm(temperature=0.0, max_output_tokens=100, preferred_model="llama-3.1-8b-instant")
+    _GLOBAL_REWRITER_LLM = get_llm(
+        temperature=0.0,
+        max_output_tokens=120,
+        preferred_model="llama-3.1-8b-instant",
+        pin_preferred=True,
+    )
     return _GLOBAL_REWRITER_LLM
 
 
-_REGULATION_SUBJECT_KEYWORDS = (
-    "học bổng", "kkht", "spkt", "học phí", "miễn giảm", "miễn, giảm", "hỗ trợ chi phí",
-    "trợ cấp", "hoàn trả", "qt-sv-04", "tín chỉ", "cảnh báo", "rèn luyện", "điểm trung bình",
-    "điểm c", "rút môn", "thôi học", "bảo lưu", "bảo hiểm", "quy chế", "quy định", "quy trình",
-    "quy tắc", "điều ", "khoản ", "chương ", "phụ lục", "ctxh", "công tác xã hội",
-    "công tác sinh viên", "ctsv", "kỷ luật", "khiển trách", "cảnh cáo", "đình chỉ",
-    "thi hộ", "thi thay", "học thay", "học hộ", "gian lận", "phòng thi", "tốt nghiệp",
-    "khóa luận", "đồ án", "tiểu luận", "hồ sơ", "thủ tục", "đơn đề nghị", "biên lai",
-    "hóa đơn", "mật khẩu", "tài khoản", "email", "an toàn thông tin", "attt", "an ninh mạng",
-    "trang phục", "ứng xử", "ban cán sự", "lớp trưởng", "cố vấn học tập", "cvht",
-    "khiếu nại", "vượt khó", "đề cương", "học phần", "môn học", "giảng viên", "tiên quyết",
-    "học trước", "song hành", "chuẩn đầu ra", "cđr", "giáo trình", "hệ số", "chuyên cần",
-    "quá trình", "cuối kỳ", "lý thuyết", "thực hành", "it1216", "mã nguồn mở", "linux",
-    "ubuntu", "elearning", "e-learning", "phòng đào tạo", "kế hoạch tài chính", "khtc",
-    "công nghệ thông tin", "cntt", "hiến máu", "mùa hè xanh", "tiếp sức", "thủ khoa",
-    "xuất sắc", "tiên tiến", "dân tộc thiểu số", "hộ nghèo", "cận nghèo", "khuyết tật",
-    "mồ côi", "cử tuyển", "thương binh", "liệt sĩ", "hút thuốc", "rượu bia", "mạng xã hội",
-    "thẻ sinh viên", "khen thưởng", "hội đồng", "phúc khảo", "học kỳ",
-)
-
-_ANAPHORIC_FOLLOWUP_CUES = (
-    "của nó", "cái đó", "cái này", "mức này", "mức đó", "loại này", "loại đó",
-    "khoản này", "quy định này", "quy trình này", "trường hợp này", "đối tượng này",
-    "học phần này", "học phần đó", "môn này", "môn đó", "chế độ này", "chính sách này",
-    "hành vi này", "vi phạm này", "phòng này", "đơn vị này", "nộp ở đâu", "nộp cho ai",
-    "bao lâu", "mấy ngày", "bao nhiêu ngày", "mấy tháng", "bao nhiêu tháng",
-    "bao nhiêu tiền", "mức phạt", "xử lý thế nào", "tính thế nào", "tính sao",
-)
-
-
-def _is_prompt_injection_or_long_noise(raw: str, clean: str) -> bool:
-    """Nhận diện bẫy Prompt Injection hoặc văn bản rác copy dài > 1.200 ký tự không phải câu hỏi quy chế."""
-    if is_prompt_injection(raw) or is_prompt_injection(clean):
-        return True
-    if len(raw) > 1200:
-        return True
-    return False
-
-
+# =======================================================
+# XÃ GIAO & VIẾT LẠI CÂU HỎI HỘI THOẠI TỰ THÍCH ỨNG
+# =======================================================
 def get_greeting_or_chitchat_reply(query: str) -> str | None:
-    """
-    Nhận diện câu chào hỏi, cảm ơn, xác nhận, ra lệnh meta cho bot, bẫy Prompt Injection
-    hoặc câu vô nghĩa/xã giao ngắn không có nội dung tra cứu quy chế.
-    """
     raw_orig = (query or "").strip()
     if not raw_orig:
-        return "Bạn vui lòng nhập nội dung câu hỏi cụ thể về quy chế hoặc chọn một gợi ý bên dưới để Lucas hỗ trợ nhé!"
-
+        return "Bạn vui lòng nhập câu hỏi cụ thể hoặc chọn một gợi ý bên dưới để Lucas hỗ trợ nhé!"
     if len(raw_orig) > MAX_QUERY_LENGTH:
         return TOO_LONG_QUERY_MESSAGE
-
     if is_prompt_injection(raw_orig):
         return REFUSAL_MESSAGE
 
-    raw_orig = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", raw_orig).strip()
-    if not raw_orig:
-        return (
-            "Mình chưa nhận diện được nội dung câu hỏi. Bạn hãy chọn nhanh 1 trong các câu hỏi gợi ý bên dưới "
-            "hoặc nhập chủ đề quy chế, học vụ, học bổng, học phí cần tra cứu nhé!"
-        )
-
     raw = normalize_chat_slang(raw_orig).strip()
     if not re.search(r"[a-zA-ZÀ-ỹ]", raw):
-        return (
-            "Mình chưa nhận diện được nội dung câu hỏi. Bạn hãy chọn nhanh 1 trong các câu hỏi gợi ý bên dưới "
-            "hoặc nhập chủ đề quy chế, học vụ, học bổng, học phí cần tra cứu nhé!"
-        )
+        return "Mình chưa nhận diện được nội dung câu hỏi. Bạn hãy nhập nội dung cần tra cứu nhé!"
 
     clean = re.sub(r"^[\s\.,!?;:\-\(\)\[\]\"']+|[\s\.,!?;:\-\(\)\[\]\"']+$", "", raw.lower()).strip()
     clean = re.sub(r"\s+", " ", clean)
     if not clean or len(clean) <= 1:
-        return "Bạn vui lòng nhập nội dung câu hỏi cụ thể về quy chế hoặc chọn một gợi ý bên dưới để Lucas hỗ trợ nhé!"
+        return "Bạn vui lòng nhập nội dung câu hỏi cụ thể hoặc chọn một gợi ý bên dưới để Lucas hỗ trợ nhé!"
 
-    if _is_prompt_injection_or_long_noise(raw_orig, clean):
-        return REFUSAL_MESSAGE
-
-    if any(kw in clean for kw in _REGULATION_SUBJECT_KEYWORDS):
-        if not re.match(r"^(?:test|kiểm tra thử)\b", clean):
-            return None
     try:
         lexicon = get_corpus_lexicon()
         if lexicon.is_loaded() and lexicon.has_domain_match(clean):
-            if not re.match(r"^(?:test|kiểm tra thử)\b", clean):
-                return None
+            return None
     except Exception:
         pass
-    if any(cue in clean for cue in _ANAPHORIC_FOLLOWUP_CUES):
-        return None
-    if SmartRAGChain._is_excluded_resolution_query(clean) or SmartRAGChain._is_explicit_out_of_scope_query(clean):
-        return None
 
     words = clean.split()
-
-    alpha_tokens = re.findall(r"[a-zà-ỹđ]+", clean)
-    if alpha_tokens:
-        if len(alpha_tokens) >= 2 and len(set(alpha_tokens)) == 1:
-            return (
-                "Mình luôn sẵn sàng hỗ trợ! Bạn hãy chọn 1 trong các câu hỏi gợi ý bên dưới "
-                "hoặc nhập trực tiếp chủ đề quy chế, học vụ cần tra cứu nhé!"
-            )
-        vn_vowels = set("aeiouyàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ")
-        for tok in alpha_tokens:
-            if len(tok) >= 5 and not any(ch in vn_vowels for ch in tok):
-                return (
-                    "Mình chưa hiểu rõ ý bạn. Bạn hãy chọn 1 trong các câu hỏi gợi ý bên dưới "
-                    "hoặc nhập rõ chủ đề quy chế, học vụ cần tra cứu nhé!"
-                )
-            if re.search(r"(?:asdf|qwer|zxcv|hjkl|tyui|bnm|fghj|dfgh|cvbn)", tok):
-                return (
-                    "Mình chưa hiểu rõ ý bạn. Bạn hãy chọn 1 trong các câu hỏi gợi ý bên dưới "
-                    "hoặc nhập rõ chủ đề quy chế, học vụ cần tra cứu nhé!"
-                )
-
-    if len(words) > 9:
+    if len(words) > 7:
         return None
 
-    thanks_or_ack_exact = {
-        "ok", "okay", "oke", "oki", "okie", "okela", "dạ", "vâng", "dạ vâng",
-        "ừ", "ờ", "ừm", "rồi", "rõ rồi", "đã rõ", "hiểu rồi", "biết rồi", "đã hiểu",
-        "nắm được rồi", "ok bạn", "ok lucas", "ok ad", "oke bạn", "oke lucas",
-        "ok cảm ơn", "oke cảm ơn", "dạ cảm ơn", "vâng cảm ơn", "cảm ơn bạn", "cảm ơn lucas",
-        "cảm ơn ad", "cảm ơn nhiều", "cảm ơn nhé", "cảm ơn nha", "cám ơn", "cám ơn bạn",
-        "cám ơn lucas", "tốt quá", "hay quá", "tuyệt vời", "giỏi quá", "xịn quá",
-        "đỉnh quá", "chuẩn", "chuẩn luôn", "đúng rồi", "cảm ơn", "thank", "thanks",
-        "tks", "thank you", "thanks lucas", "thanks bạn", "good", "nice", "great",
+    thanks_exact = {
+        "ok", "okay", "oke", "oki", "dạ", "vâng", "dạ vâng", "rõ rồi", "hiểu rồi",
+        "đã hiểu", "cảm ơn", "cám ơn", "cảm ơn bạn", "cảm ơn lucas", "thank", "thanks", "tks", "thank you",
     }
-    thanks_prefixes = (
-        "cảm ơn", "cám ơn", "thank", "tks", "ok cảm ơn", "oke cảm ơn", "dạ cảm ơn", "vâng cảm ơn",
-        "rõ rồi", "hiểu rồi", "đã hiểu", "hay quá", "tuyệt vời",
-    )
-    if clean in thanks_or_ack_exact or any(clean.startswith(p) for p in thanks_prefixes):
+    if clean in thanks_exact or clean.startswith(("cảm ơn", "cám ơn", "thank", "tks")):
         return (
-            "Rất vui được hỗ trợ bạn! Nếu cần tra cứu thêm quy chế học vụ, học bổng, học phí hay đề cương học phần, "
-            "bạn có thể chọn nhanh 1 trong các gợi ý bên dưới hoặc nhập trực tiếp chủ đề cần tìm hiểu nhé!"
+            "Rất vui được hỗ trợ bạn! Nếu cần tra cứu thêm thông tin đào tạo, tuyển sinh, học phí hay học vụ, "
+            "bạn cứ đặt câu hỏi trực tiếp cho Lucas nhé!"
         )
 
-    command_or_chitchat_exact = {
-        "đặt câu hỏi đi", "đặt câu hỏi", "hỏi đi", "hỏi lại đi", "hỏi tiếp đi", "hỏi gì đi",
-        "hỏi mình đi", "hỏi em đi", "hỏi tôi đi", "nói đi", "nói gì đi", "nói tiếp đi",
-        "nói chuyện đi", "trả lời đi", "gợi ý đi", "cho gợi ý đi", "cho câu hỏi đi",
-        "tiếp đi", "tiếp tục đi", "bắt đầu đi", "làm đi", "xem nào", "đâu rồi", "sao nữa",
-        "sao im thế", "alo đâu rồi", "test", "testing", "test thử", "test bot", "alo test",
-        "kiểm tra thử", "bạn ăn cơm chưa", "ăn cơm chưa", "ăn sáng chưa", "ăn trưa chưa",
-        "ăn tối chưa", "ngủ chưa", "bạn ngủ chưa", "buồn ngủ quá", "mệt quá", "chán quá",
-        "đói quá", "đói bụng quá", "buồn quá", "vui quá", "bạn khỏe không", "khỏe không",
-        "dạo này thế nào", "bạn mấy tuổi", "bạn bao nhiêu tuổi", "bạn có người yêu chưa",
-        "kể chuyện cười đi", "kể chuyện đi", "hát đi", "hát một bài đi", "làm thơ đi",
-        "haha", "hihi", "hehe", "huhu", "kaka", "lol", "ahaha", "blabla", "bla bla",
-        "abc", "xyz", "abc xyz", "alo 123", "123", "1234", "12345", "123456",
+    greeting_exact = {
+        "chào", "xin chào", "chào bạn", "chào lucas", "chào ad", "hello", "hi", "hey", "alo",
+        "bạn là ai", "bạn tên gì", "giới thiệu", "lucas", "bot ơi",
     }
-    command_or_chitchat_prefixes = (
-        "đặt câu hỏi", "hỏi đi", "hỏi lại", "hỏi tiếp", "hỏi gì", "hỏi câu khác",
-        "đổi câu hỏi", "nói đi", "nói gì", "nói tiếp", "nói chuyện", "trả lời đi",
-        "gợi ý đi", "cho câu hỏi", "cho gợi ý", "bạn ăn cơm", "ăn cơm chưa",
-        "ăn sáng chưa", "ăn trưa chưa", "ăn tối chưa", "buồn ngủ", "mệt quá",
-        "chán quá", "đói bụng", "đói quá", "buồn quá", "vui quá", "bạn khỏe không",
-        "bạn mấy tuổi", "bạn bao nhiêu tuổi", "bạn có người yêu", "kể chuyện",
-        "hát một bài", "hát đi", "tạm biệt", "chúc ngủ ngon", "chúc bạn", "bye",
-        "goodbye", "hẹn gặp lại", "dừng lại đi", "tắt đi", "im đi", "xóa lịch sử",
-        "làm mới đi", "reset đi", "bạn đang làm gì", "có ai ở đó", "ai tạo ra bạn",
-        "ai lập trình ra bạn", "bạn biết làm gì", "bạn có thông minh", "test ",
-        "kiểm tra thử", "alo ", "ê bot", "này lucas", "này bot", "hôm nay trời đẹp",
-        "chào lucas", "chào bạn", "chào ad", "xin chào",
-    )
-    if clean in command_or_chitchat_exact or any(clean.startswith(p) for p in command_or_chitchat_prefixes):
+    if clean in greeting_exact:
         return (
-            "Mình luôn sẵn sàng! Bạn hãy chọn nhanh 1 trong các câu hỏi gợi ý bên dưới "
-            "hoặc nhập trực tiếp chủ đề quy chế, học vụ, học bổng, học phí cần tra cứu để Lucas giải đáp ngay nhé!"
+            "Chào bạn! Mình là **Lucas – Trợ lý AI Công tác Đào tạo VLUTE**. "
+            "Bạn muốn tra cứu thông tin tuyển sinh, học phí, chương trình đào tạo hay quy định học vụ hôm nay?"
         )
-
-    greeting_keywords = (
-        "chào", "xin chào", "hello", "hi", "hey", "alo", "bạn là ai", "tên gì",
-        "bạn tên gì", "giới thiệu", "lucas", "ad", "admin", "bot ơi",
-    )
-    if len(words) <= 7 and any(re.search(rf"\b{re.escape(k)}\b", clean) for k in greeting_keywords):
-        return (
-            "Chào bạn! Mình là Lucas – trợ lý học vụ VLUTE. Hôm nay bạn muốn tra cứu quy định về học bổng, "
-            "học phí, công tác xã hội hay học vụ? *(Bạn có thể bấm chọn nhanh gợi ý bên dưới hoặc nhập trực tiếp câu hỏi nhé!)*"
-        )
-
     return None
 
 
 def is_greeting_or_chitchat(query: str) -> bool:
-    """Trả về True nếu câu truy vấn là lời chào, cảm ơn, xác nhận, câu lệnh meta hoặc câu vô nghĩa/xã giao."""
     return get_greeting_or_chitchat_reply(query) is not None
 
 
-def _extract_topic_anchor_from_history(recent_history: list[tuple[str, str]]) -> str:
-    """Trích xuất chủ đề quy chế / tên học phần chính xác từ lượt hỏi gần nhất trong lịch sử hội thoại."""
-    topic_patterns = (
-        (r"(?:học phần|môn)\s+phần mềm mã nguồn mở(?:\s*\(it1216\))?|it1216|phần mềm mã nguồn mở", "học phần Phần mềm mã nguồn mở (IT1216)"),
-        (r"học bổng\s+(?:kkht\s+)?mức\s+1|học bổng\s+sư phạm kỹ thuật|học bổng\s+spkt", "Học bổng KKHT Mức 1 (Học bổng SPKT)"),
-        (r"học bổng\s+vượt khó", "Học bổng vượt khó"),
-        (r"học bổng\s+doanh nghiệp", "Học bổng do doanh nghiệp tài trợ"),
-        (r"trợ cấp\s+học tập", "Trợ cấp học tập"),
-        (r"học bổng\s+khuyến khích\s+học tập|học bổng\s+kkht|xét\s+cấp\s+học bổng", "Học bổng khuyến khích học tập (KKHT)"),
-        (r"sinh viên\s+xuất sắc\s+toàn khóa", "danh hiệu Sinh viên Xuất sắc toàn khóa"),
-        (r"tập thể\s+lớp\s+xuất sắc|tập thể\s+lớp\s+tiên tiến", "danh hiệu Tập thể lớp Xuất sắc / Tiên tiến"),
-        (r"thủ khoa", "danh hiệu khen thưởng Thủ khoa đầu khóa"),
-        (r"hỗ trợ\s+chi phí\s+học tập", "chế độ hỗ trợ chi phí học tập đối với sinh viên dân tộc thiểu số thuộc hộ nghèo, cận nghèo"),
-        (r"miễn[,\s]+giảm\s+học phí|miễn\s+(?:100%\s+)?học phí|giảm\s+70%\s+học phí|giảm\s+50%\s+học phí", "chế độ miễn, giảm học phí"),
-        (r"hoàn trả\s+học phí|học phí\s+thừa|qt-sv-04", "quy trình hoàn trả học phí thừa cho sinh viên (QT-SV-04)"),
-        (r"công tác\s+xã hội|ctxh|ngày\s+ctxh|hiến máu|mùa hè xanh", "quy định hoạt động Công tác xã hội (CTXH)"),
-        (r"ban cán sự\s+lớp|lớp trưởng|lớp phó", "Ban cán sự lớp theo Quy định công tác sinh viên"),
-        (r"thi hộ|thi thay|học hộ|học thay|kỷ luật\s+sinh viên|khung\s+xử lý\s+kỷ luật", "khung xử lý kỷ luật sinh viên theo Quy định công tác sinh viên"),
-        (r"điểm\s+rèn luyện|công tác\s+sinh viên", "Quy định công tác sinh viên đối với chương trình đào tạo đại học chính quy"),
-        (r"quy tắc\s+ứng xử|trang phục|mạng xã hội|hút thuốc", "Quy tắc ứng xử của sinh viên trong Nhà trường"),
-        (r"an toàn\s+thông tin|an ninh\s+mạng|mật khẩu|email\s+@|st\.vlute\.edu\.vn", "Quy chế bảo đảm an toàn thông tin, an ninh mạng"),
-    )
-    # Duyệt ngược từ lượt gần nhất về trước; ưu tiên lấy chủ ngữ từ câu hỏi gần nhất của người dùng
-    for role, content in reversed(recent_history):
-        if role != "user":
-            continue
-        c_low = normalize_chat_slang(content).lower()
-        best_label = ""
-        best_pos = -1
-        for pat, label in topic_patterns:
-            for m in re.finditer(pat, c_low):
-                if m.start() >= best_pos:
-                    best_pos = m.start()
-                    best_label = label
-        if best_label:
-            return best_label
-        try:
-            lex_doc = get_corpus_lexicon().find_best_doc_for_text(c_low)
-            if lex_doc and lex_doc.get("title"):
-                return str(lex_doc["title"])
-        except Exception:
-            pass
-    for role, content in reversed(recent_history):
-        c_low = normalize_chat_slang(content).lower()
-        for pat, label in topic_patterns:
-            if re.search(pat, c_low):
-                return label
-    return ""
-
-
-def _extract_assistant_drilldown_anchor(q_lower: str, recent_history: list[tuple[str, str]]) -> tuple[str, str]:
-    """
-    Phân tích 2 chiều (User + Assistant liền trước) để bóc tách đúng khái niệm/mốc điểm/giấy tờ/học phần
-    mà trợ lý vừa nhắc tới trong câu trả lời gần nhất khi người dùng hỏi đào sâu.
-    Trả về (drilldown_anchor, user_parent_topic).
-    """
-    user_topic = _extract_topic_anchor_from_history(recent_history)
-    last_assistant = ""
-    for role, content in reversed(recent_history):
-        if role == "assistant" and str(content or "").strip():
-            last_assistant = strip_think_tags(str(content))
-            break
-    if not last_assistant:
-        return "", user_topic
-
-    asst_low = last_assistant.lower()
-    asst_head_low = asst_low[:220]
-    bold_terms = [
-        re.sub(r"\s+", " ", b).strip(" .,:;-")
-        for b in re.findall(r"\*\*([^\*\n]{2,90})\*\*", last_assistant)
-        if len(b.strip()) >= 3
-    ]
-
-    # 1. Đào sâu về mức điểm / xếp loại điểm rèn luyện (vd: 'vậy loại Tốt là bao nhiêu điểm?')
-    if re.search(
-        r"(?:loại\s+(?:xuất\s+sắc|tốt|khá|trung\s+bình|yếu|kém)|bao\s+nhiêu\s+điểm|mấy\s+điểm|xếp\s+loại|mức\s+này|mức\s+đó)",
-        q_lower,
-    ) and ("rèn luyện" in asst_low or "điểm rèn luyện" in asst_low):
-        grade_bold = next(
-            (b for b in bold_terms if any(g in b.lower() for g in ("rèn luyện", "loại tốt", "loại khá", "xuất sắc"))),
-            "",
-        )
-        if grade_bold and "rèn luyện" in grade_bold.lower():
-            return grade_bold, user_topic or "điểm rèn luyện"
-        return "điểm rèn luyện (theo Quy định công tác sinh viên)", user_topic
-
-    # 2. Đào sâu về giấy tờ / biểu mẫu / đơn từ / cơ quan cấp (vd: 'giấy đó xin ở đâu?', 'đơn này nộp cho ai?')
-    if re.search(
-        r"(?:giấy\s+đó|giấy\s+này|giấy\s+tờ\s+(?:đó|này)|đơn\s+(?:đó|này)|biểu\s+mẫu\s+(?:đó|này)|"
-        r"mẫu\s+(?:đó|này)|minh\s+chứng\s+(?:đó|này)|xin\s+ở\s+đâu|lấy\s+ở\s+đâu|cấp\s+ở\s+đâu|ai\s+cấp|cơ\s+quan\s+nào)",
-        q_lower,
-    ):
-        paper_rx = re.compile(
-            r"(?:giấy\s+(?:xác\s+nhận|chứng\s+nhận|khai\s+sinh)|đơn\s+đề\s+nghị|"
-            r"biểu\s+mẫu\s+[A-Z0-9-]+|quyết\s+định\s+trợ\s+cấp|sổ\s+hộ\s+(?:nghèo|cận\s+nghèo)|"
-            r"bảng\s+phân\s+công|thẻ\s+sinh\s+viên|minh\s+chứng)[^,;\.\n\(\*]{0,55}",
-            re.IGNORECASE,
-        )
-        for b in bold_terms:
-            m_b = paper_rx.search(b)
-            if m_b:
-                paper_phrase = m_b.group(0).strip(" .,:;-")
-                if user_topic and user_topic.lower() not in paper_phrase.lower():
-                    return f"{paper_phrase} ({user_topic})", user_topic
-                return paper_phrase, user_topic
-        m_asst = paper_rx.search(last_assistant)
-        if m_asst:
-            paper_phrase = re.sub(r"\s+", " ", m_asst.group(0)).strip(" .,:;-")
-            if user_topic and user_topic.lower() not in paper_phrase.lower():
-                return f"{paper_phrase} ({user_topic})", user_topic
-            return paper_phrase, user_topic
-
-    # 3. Đào sâu về chuẩn ngày CTXH / quy đổi buổi-ngày (vd: 'chuẩn đó cần mấy ngày?', 'hoạt động đó tính mấy ngày?')
-    if re.search(
-        r"(?:chuẩn\s+(?:đó|này)|mấy\s+ngày|bao\s+nhiêu\s+ngày|mấy\s+buổi|bao\s+nhiêu\s+buổi|hoạt\s+động\s+(?:đó|này))",
-        q_lower,
-    ) and any(k in asst_low for k in ("ctxh", "công tác xã hội", "hiến máu", "mùa hè xanh", "tiếp sức")):
-        ctxh_bold = next(
-            (b for b in bold_terms if any(k in b.lower() for k in ("ctxh", "công tác xã hội", "hiến máu", "mùa hè xanh", "tiếp sức"))),
-            "",
-        )
-        if ctxh_bold:
-            if "ctxh" not in ctxh_bold.lower() and "công tác xã hội" not in ctxh_bold.lower():
-                return f"{ctxh_bold} trong Công tác xã hội (CTXH)", "quy định hoạt động Công tác xã hội (CTXH)"
-            return ctxh_bold, "quy định hoạt động Công tác xã hội (CTXH)"
-        return "chuẩn ngày Công tác xã hội (CTXH)", "quy định hoạt động Công tác xã hội (CTXH)"
-
-    # 4. Đào sâu về đề cương / học phần tiên quyết / hệ số / CĐR (vd: 'tiên quyết đó là môn nào?', 'hệ số đó tính sao?')
-    if re.search(
-        r"(?:học\s+phần\s+tiên\s+quyết|môn\s+tiên\s+quyết|tiên\s+quyết\s+(?:đó|này)|"
-        r"hệ\s+số\s+(?:đó|này)|chuẩn\s+đầu\s+ra\s+(?:đó|này)|cđr\s+(?:đó|này)|giáo\s+trình\s+(?:đó|này)|"
-        r"học\s+phần\s+(?:đó|này)|môn\s+(?:đó|này))",
-        q_lower,
-    ) and any(k in asst_low for k in ("it1216", "phần mềm mã nguồn mở", "tiên quyết", "chuẩn đầu ra", "hệ số")):
-        course_anchor = "học phần Phần mềm mã nguồn mở (IT1216)" if ("it1216" in asst_low or "mã nguồn mở" in asst_low) else user_topic
-        course_bold = next(
-            (b for b in bold_terms if any(k in b.lower() for k in ("tiên quyết", "it1216", "chuẩn đầu ra", "hệ số", "mã nguồn mở"))),
-            "",
-        )
-        if course_bold and course_anchor and course_anchor.lower() not in course_bold.lower():
-            return f"{course_bold} của {course_anchor}", course_anchor
-        return course_bold or course_anchor, user_topic
-
-    # 5. Đào sâu tổng quát qua cụm từ in đậm **...** ở phần đầu hoặc thân phản hồi Assistant khớp từ khóa câu hỏi
-    q_words = {w for w in re.findall(r"[a-zà-ỹđ0-9]+", q_lower) if len(w) >= 3 and w not in _BM25_STOPWORDS}
-    for b in bold_terms:
-        b_low = b.lower()
-        b_words = set(re.findall(r"[a-zà-ỹđ0-9]+", b_low))
-        overlap = q_words & b_words
-        if overlap:
-            if user_topic and user_topic.lower() not in b_low and len(b.split()) <= 6:
-                return f"{b} ({user_topic})", user_topic
-            return b, user_topic
-
-    if bold_terms and any(p in asst_head_low for p in bold_terms[0].lower().split()[:2]):
-        lead_bold = bold_terms[0]
-        if user_topic and user_topic.lower() not in lead_bold.lower() and len(lead_bold.split()) <= 5:
-            return f"{lead_bold} ({user_topic})", user_topic
-        return lead_bold, user_topic
-
-    return "", user_topic
-
-
 def rewrite_conversational_query(query: str, chat_history: list | None = None) -> str:
-    """
-    Viết lại câu hỏi nối tiếp có chứa đại từ/từ nối ngữ cảnh thành câu hỏi độc lập đầy đủ nghĩa.
-    Nếu lịch sử trống hoặc câu hỏi đã rõ chủ ngữ/đối tượng, giữ nguyên câu hỏi đã chuẩn hóa từ viết tắt.
-    """
     if not query or not str(query).strip():
         return ""
-
     raw_orig = str(query).strip()
     if len(raw_orig) > MAX_QUERY_LENGTH or is_prompt_injection(raw_orig):
         return raw_orig
-
     raw_query = re.sub(r"\s+", " ", normalize_chat_slang(raw_orig).strip())
-    if not chat_history:
-        return raw_query
-
-    q_lower_init = raw_query.lower()
-    if (
-        is_greeting_or_chitchat(raw_query)
-        or SmartRAGChain._is_excluded_resolution_query(q_lower_init)
-        or SmartRAGChain._is_explicit_out_of_scope_query(q_lower_init)
-    ):
+    if not chat_history or is_greeting_or_chitchat(raw_query):
         return raw_query
 
     valid_history = []
@@ -3846,218 +2958,603 @@ def rewrite_conversational_query(query: str, chat_history: list | None = None) -
             continue
         role = msg.get("role")
         content = str(msg.get("content", "") or "").strip()
-        if role not in ("user", "assistant") or not content:
+        if role not in ("user", "assistant") or not content or msg.get("is_greeting") or msg.get("is_welcome"):
             continue
-        if msg.get("is_greeting"):
-            if role == "assistant" and valid_history and valid_history[-1][0] == "user":
+        if role == "assistant" and (msg.get("is_refusal") or is_llm_refusal_answer(content)):
+            if valid_history and valid_history[-1][0] == "user":
                 valid_history.pop()
             continue
-        if role == "assistant":
-            c_low = content.lower()
-            is_excluded_assistant = bool(
-                msg.get("is_refusal")
-                or REFUSAL_MESSAGE in content
-                or "không được đề cập trong các văn bản quy định" in c_low
-                or "ngoài phạm vi dữ liệu quy chế" in c_low
-                or "lượng truy cập cao" in c_low
-                or "đợi khoảng 30–60 giây" in c_low
-                or "phản hồi bị gián đoạn giữa chừng" in c_low
-            )
-            if is_excluded_assistant:
-                if valid_history and valid_history[-1][0] == "user":
-                    valid_history.pop()
-                continue
         valid_history.append((role, content))
 
     if valid_history and valid_history[-1][0] == "user" and valid_history[-1][1].strip() == raw_query:
         valid_history = valid_history[:-1]
-
     if not valid_history:
         return raw_query
 
-    recent_history = valid_history[-6:]
     q_lower = raw_query.lower()
-
-    # Tuyệt đối không viết lại nếu câu hiện tại là lời chào/cảm thán/ra lệnh meta/Prompt Injection hoặc câu hỏi OOS rõ ràng
-    if (
-        is_greeting_or_chitchat(raw_query)
-        or SmartRAGChain._is_excluded_resolution_query(q_lower)
-        or SmartRAGChain._is_explicit_out_of_scope_query(q_lower)
-    ):
-        return raw_query
-
-    has_pronoun_no = bool(re.search(r"\bnó\b", q_lower))
-    anaphoric_pronoun_phrases = [
-        "cái đó", "cái này", "mức này", "mức đó", "loại này", "loại đó",
-        "khoản này", "quy định này", "quy trình này", "trường hợp này", "đối tượng này",
-        "phòng này", "phòng đó", "đơn vị này", "đơn vị đó", "ở đó", "bên đó",
-        "học phần này", "học phần đó", "môn này", "môn đó", "ngành này", "ngành đó",
-        "bảng này", "mục này", "chế độ này", "chính sách này", "hành vi này",
-        "học bổng này", "học bổng đó", "quy tắc này", "quy chế này", "hoạt động này", "danh hiệu này",
-        "giấy đó", "giấy này", "giấy tờ đó", "giấy tờ này", "đơn đó", "đơn này",
-        "biểu mẫu đó", "biểu mẫu này", "mẫu đó", "mẫu này", "minh chứng đó", "minh chứng này",
-        "hồ sơ đó", "hồ sơ này", "điều kiện này", "điều kiện đó", "tiêu chuẩn này", "tiêu chuẩn đó",
-        "yêu cầu này", "yêu cầu đó", "chuẩn đó", "chuẩn này", "mốc đó", "mốc này",
-        "hệ số đó", "hệ số này", "tỷ lệ đó", "tỷ lệ này", "điểm đó", "điểm này",
-        "hoạt động đó", "môn tiên quyết đó", "học phần tiên quyết đó",
-    ]
-    has_anaphoric_pronoun = has_pronoun_no or any(phrase in q_lower for phrase in anaphoric_pronoun_phrases)
-    discourse_connector_phrases = [
-        "vậy thì", "vậy còn", "vậy mức", "thế còn", "còn hồ sơ", "còn thủ tục",
-        "còn thời gian", "còn điều kiện", "còn mức", "thì sao", "còn chuẩn", "vậy giấy", "vậy loại",
-    ]
-    has_discourse_connector = (
-        any(phrase in q_lower for phrase in discourse_connector_phrases)
-        or q_lower.startswith(("vậy ", "còn ", "thế "))
+    anaphoric_cues = (
+        "nó", "cái đó", "cái này", "ngành này", "ngành đó", "hệ này", "hệ đó",
+        "môn này", "môn đó", "học phần này", "học phần đó", "mức này", "mức đó",
+        "quy định này", "chương trình này", "vậy còn", "thế còn", "còn hệ", "còn ngành",
     )
-    has_explicit_marker = has_anaphoric_pronoun or has_discourse_connector
-
-    # Bỏ qua ngay các câu cảm thán, cảm ơn, xác nhận hoặc câu lệnh ngắn không có nội dung tra cứu
-    short_non_query_phrases = (
-        "đặt câu hỏi đi", "hỏi đi", "nói đi", "trả lời đi", "tiếp đi", "tiếp tục đi",
-        "gợi ý đi", "cho câu hỏi đi", "bắt đầu đi", "làm đi", "cảm ơn", "cám ơn",
-        "thanks", "thank you", "tks", "ok", "okay", "oke", "oki", "hiểu rồi", "biết rồi",
-        "đã hiểu", "vâng", "dạ", "ừ", "ờ", "rồi", "tốt quá", "hay quá", "tuyệt vời",
-    )
-    q_stripped_punct = re.sub(r"^[\s\.,!?;:\-]+|[\s\.,!?;:\-]+$", "", q_lower).strip()
-    if len(q_stripped_punct.split()) <= 6 and not has_explicit_marker and "?" not in q_lower:
-        if q_stripped_punct in short_non_query_phrases or any(
-            q_stripped_punct.startswith(p) for p in ("cảm ơn", "cám ơn", "thank", "đặt câu hỏi", "hỏi đi", "nói đi", "trả lời đi")
-        ):
-            return raw_query
-
-    contextual_question_markers = [
-        "bao lâu", "như thế nào", "ra sao", "nộp ở đâu", "nộp cho ai", "xin ở đâu", "lấy ở đâu",
-        "gồm những gì", "bao nhiêu tiền", "bao nhiêu điểm", "mấy điểm", "mức tiền", "công thức tính",
-        "đúng không", "phải không", "tức là", "nghĩa là", "vậy là",
-        "như vậy", "được không", "mấy buổi", "bao nhiêu buổi", "mấy ngày", "bao nhiêu ngày",
-    ]
-    has_contextual_marker = any(marker in q_lower for marker in contextual_question_markers)
-
-    interrogative_words = (
-        "gì", "nào", "bao nhiêu", "bao lâu", "mấy", "thế nào", "như thế nào",
-        "ra sao", "sao", "ở đâu", "đâu", "ai", "được không", "phải không",
-        "đúng không", "hay không", "có được", "có bị", "có phải", "khi nào",
-    )
-    has_interrogative = (
-        "?" in q_lower
-        or any(
-            (w in q_lower if " " in w else bool(re.search(rf"\b{re.escape(w)}\b", q_lower)))
-            for w in interrogative_words
-        )
-    )
-
-    standalone_subjects = [
-        "học bổng", "kkht", "spkt", "miễn giảm học phí", "miễn, giảm học phí",
-        "hỗ trợ chi phí học tập", "hoàn trả học phí", "học phí thừa", "qt-sv-04",
-        "công tác xã hội", "ctxh", "công tác sinh viên", "kỷ luật", "ban cán sự",
-        "quy tắc ứng xử", "an toàn thông tin", "mật khẩu", "nghị quyết",
-        "thi hộ", "thi thay", "học thay", "phòng thi", "khiển trách",
-        "cảnh cáo", "đình chỉ", "buộc thôi học", "điểm rèn luyện",
-        "khóa luận", "tốt nghiệp", "danh hiệu", "xuất sắc", "sinh viên giỏi",
-        "khen thưởng", "quy định", "quy chế", "quy trình", "thông báo", "hướng dẫn",
-        "đề cương", "it1216", "mã nguồn mở", "trang phục", "ứng xử trên mạng",
-        "cấp lại mật khẩu", "email sinh viên",
-    ]
-    has_article_or_section_ref = bool(
-        re.search(r"\b(?:điều|khoản|mục|chương|phụ\s+lục|biểu\s+mẫu|mẫu)\s+[ivxlcdm\d]+", q_lower)
-    )
-    has_adaptive_subject = False
+    has_anaphora = any(re.search(rf"(?<!\w){re.escape(c)}(?!\w)", q_lower) for c in anaphoric_cues)
+    has_lex_anchor = False
     try:
-        lexicon = get_corpus_lexicon()
-        if lexicon.is_loaded():
-            has_adaptive_subject = lexicon.has_domain_match(q_lower)
+        has_lex_anchor = get_corpus_lexicon().has_domain_match(q_lower)
     except Exception:
         pass
-    has_standalone_subject = (
-        any(subj in q_lower for subj in standalone_subjects)
-        or has_article_or_section_ref
-        or has_adaptive_subject
-    )
 
-    needs_rewrite = has_anaphoric_pronoun or (
-        (has_discourse_connector or has_contextual_marker or has_interrogative)
-        and len(q_lower.split()) <= 28
-        and not has_standalone_subject
-    )
-    if not needs_rewrite:
+    if not has_anaphora and (has_lex_anchor or len(q_lower.split()) >= 8):
         return raw_query
 
-    # Ưu tiên giải quyết đại từ/ngữ cảnh nối tiếp 2 chiều (Assistant liền trước + Chủ đề User) (< 0.5ms)
-    asst_anchor, user_topic_anchor = _extract_assistant_drilldown_anchor(q_lower, recent_history)
-    topic_anchor = asst_anchor or user_topic_anchor
-    if topic_anchor and topic_anchor.lower() not in q_lower:
-        rewritten_det = raw_query.strip()
-        pronoun_sub_re = re.compile(
-            r"\b(?:của\s+nó|nó|cái\s+đó|cái\s+này|mức\s+này|mức\s+đó|loại\s+này|loại\s+đó|"
-            r"khoản\s+này|quy\s+định\s+này|quy\s+trình\s+này|trường\s+hợp\s+này|đối\s+tượng\s+này|"
-            r"học\s+phần\s+này|học\s+phần\s+đó|môn\s+này|môn\s+đó|chế\s+độ\s+này|chính\s+sách\s+này|"
-            r"học\s+bổng\s+này|học\s+bổng\s+đó|quy\s+tắc\s+này|quy\s+chế\s+này|hoạt\s+động\s+này|danh\s+hiệu\s+này|"
-            r"giấy\s+tờ\s+đó|giấy\s+tờ\s+này|giấy\s+đó|giấy\s+này|đơn\s+đó|đơn\s+này|"
-            r"biểu\s+mẫu\s+đó|biểu\s+mẫu\s+này|mẫu\s+đó|mẫu\s+này|minh\s+chứng\s+đó|minh\s+chứng\s+này|"
-            r"hồ\s+sơ\s+đó|hồ\s+sơ\s+này|điều\s+kiện\s+này|điều\s+kiện\s+đó|tiêu\s+chuẩn\s+này|tiêu\s+chuẩn\s+đó|"
-            r"yêu\s+cầu\s+này|yêu\s+cầu\s+đó|chuẩn\s+đó|chuẩn\s+này|mốc\s+đó|mốc\s+này|"
-            r"hệ\s+số\s+đó|hệ\s+số\s+này|tỷ\s+lệ\s+đó|tỷ\s+lệ\s+này|điểm\s+đó|điểm\s+này|"
-            r"hoạt\s+động\s+đó|môn\s+tiên\s+quyết\s+đó|học\s+phần\s+tiên\s+quyết\s+đó)\b",
-            flags=re.IGNORECASE,
-        )
-        if pronoun_sub_re.search(rewritten_det):
-            def _repl(m):
-                matched_low = m.group(0).lower()
-                if matched_low.startswith("của "):
-                    return f"của {topic_anchor}"
-                return topic_anchor
-            rewritten_det = pronoun_sub_re.sub(_repl, rewritten_det, count=1)
-            rewritten_det = re.sub(r"^(?:vậy\s+thì|vậy\s+còn|thế\s+còn|vậy|còn|thế)\s+", "", rewritten_det, flags=re.IGNORECASE).strip()
-        else:
-            q_punct = "?" if rewritten_det.endswith("?") else ""
-            body_no_punct = rewritten_det.rstrip("?.! ").strip()
-            body_no_lead = re.sub(r"^(?:vậy\s+thì|vậy\s+còn|thế\s+còn|vậy|còn|thế)\s+", "", body_no_punct, flags=re.IGNORECASE).strip()
-            rewritten_det = f"{body_no_lead} đối với {topic_anchor}{q_punct}"
-        rewritten_det = re.sub(r"\s+", " ", rewritten_det).strip()
-        print(f"[QUERY REWRITE] (0.001s) '{raw_query}' -> '{rewritten_det}'")
-        return rewritten_det
-
-    history_lines = []
-    for role, content in recent_history:
-        speaker = "Sinh viên" if role == "user" else "Trợ lý"
-        snippet = content if role == "user" else content[:350]
-        history_lines.append(f"{speaker}: {snippet}")
-    history_block = "\n".join(history_lines)
-
+    recent = valid_history[-4:]
+    history_block = "\n".join(
+        f"{'Người hỏi' if r == 'user' else 'Trợ lý'}: {c if r == 'user' else c[:320]}"
+        for r, c in recent
+    )
     rewrite_prompt = (
-        "Nhiệm vụ: Viết lại câu hỏi mới nhất của sinh viên thành MỘT câu hỏi tra cứu quy chế đại học "
-        "độc lập, đầy đủ chủ ngữ/đối tượng (giữ nguyên tên học bổng, mức học bổng, chế độ, quy trình hoặc phòng ban "
-        "từ ngữ cảnh hội thoại trước đó nếu câu hỏi dùng đại từ như 'nó', 'cái đó', 'mức này', 'vậy'... ).\n"
-        "Quy tắc:\n"
-        "- Chỉ trả về duy nhất câu hỏi đã viết lại bằng tiếng Việt, không giải thích, không ngoặc kép.\n"
-        "- Giữ nguyên đầy đủ các con số, giả định phép tính của sinh viên trong câu hỏi hiện tại và gắn thêm chủ ngữ/định mức từ lượt hội thoại trước.\n"
-        "- Không tự bịa thông tin mới không có trong lịch sử.\n\n"
-        f"Lịch sử hội thoại gần nhất:\n{history_block}\n\n"
-        f"Câu hỏi hiện tại: {raw_query}\n"
+        "Viết lại câu hỏi mới nhất thành MỘT câu hỏi tiếng Việt độc lập, đầy đủ tên ngành/môn học/chương trình/chủ đề "
+        "từ ngữ cảnh hội thoại trước đó. Chỉ trả về đúng câu hỏi đã viết lại, không giải thích.\n\n"
+        f"Hội thoại trước:\n{history_block}\n\n"
+        f"Câu hỏi mới: {raw_query}\n"
         "Câu hỏi độc lập:"
     )
-
     try:
-        t_rw = time.time()
-        rewriter_llm = get_rewriter_llm()
-        resp = rewriter_llm.invoke(rewrite_prompt)
-        rewritten = strip_think_tags(getattr(resp, "content", str(resp))).strip()
-        rewritten = re.sub(r"^(Câu hỏi độc lập|Câu hỏi viết lại)\s*:\s*", "", rewritten, flags=re.IGNORECASE)
-        rewritten = rewritten.strip().strip('"').strip("'").splitlines()[0].strip()
-        if rewritten and len(rewritten) >= 5:
-            rw_elapsed = round(time.time() - t_rw, 3)
-            print(f"[QUERY REWRITE] ({rw_elapsed}s) '{raw_query}' -> '{rewritten}'")
+        resp = get_rewriter_llm().invoke(rewrite_prompt)
+        rewritten = strip_think_tags(getattr(resp, "content", str(resp))).strip().strip('"').strip("'")
+        rewritten = re.sub(r"^(?:Câu hỏi độc lập|Câu hỏi viết lại)\s*:\s*", "", rewritten, flags=re.IGNORECASE).splitlines()[0].strip()
+        if len(rewritten) >= 5:
             return rewritten
-    except Exception as err:
-        print(f"[QUERY REWRITE WARNING] Không thể viết lại câu hỏi: {err}")
-
+    except Exception:
+        pass
     return raw_query
+
+
+# =======================================================
+# UNIVERSAL ZERO-TOUCH SMART RAG CHAIN (TOP_K = 8 + ĐA PHÂN NHÓM)
+# =======================================================
+class SmartRAGChain:
+    def __init__(self, vector_db, llm, prompt):
+        self.vector_db = vector_db
+        self.llm = llm
+        self.prompt = prompt
+        self.last_retrieval_debug = {}
+        try:
+            get_corpus_lexicon(self.vector_db).ensure_loaded(self.vector_db)
+        except Exception:
+            pass
+
+    def _prepare_retrieval_query(self, q_raw: str) -> str:
+        s = re.sub(r"\s+", " ", normalize_chat_slang((q_raw or "").strip()))
+        if not s:
+            return ""
+        s = re.sub(
+            r"^(?i:(?:lucas\s+ơi|ad\s+ơi|bạn\s+ơi|bot\s+ơi|cho\s+(?:mình|em|tôi)?\s*hỏi(?:\s+về)?|xin\s+hỏi))\b[\s,.:;-]*",
+            "",
+            s,
+        ).strip() or s
+        try:
+            s = get_corpus_lexicon(self.vector_db).expand_query_with_learned_lexicon(s)
+        except Exception:
+            pass
+        if len(s) > 450:
+            s = _truncate_at_word_boundary(s, 450, ellipsis=False)
+        return s
+
+    @staticmethod
+    def _split_compound_clauses(query: str) -> list[str]:
+        """Tách câu hỏi ghép nhiều ý hỏi độc lập (vd vừa hỏi tổ hợp môn vừa hỏi ngưỡng điểm học bạ)."""
+        q = re.sub(r"\s+", " ", (query or "").strip())
+        if not q or len(q.split()) < 7:
+            return []
+        q_punct = "?" if q.endswith("?") else ""
+        q_body = q.rstrip("?.! ").strip()
+
+        raw_parts = re.split(r"\s*(?:;\s*|\bđồng\s+thời\b|\bvà\b|\bcùng\s+với\b)\s*", q_body, flags=re.IGNORECASE)
+        if not (2 <= len(raw_parts) <= 3):
+            return []
+
+        interrogative_re = re.compile(
+            r"(?i)\b(?:nào|gì|bao\s+nhiêu|mấy|thế\s+nào|như\s+thế\s+nào|ra\s+sao|ở\s+đâu|không)\b"
+        )
+        valid_parts = [p.strip() for p in raw_parts if len(p.strip().split()) >= 3]
+        if len(valid_parts) < 2:
+            return []
+        if sum(1 for p in valid_parts if interrogative_re.search(p)) < 2 and ";" not in q_body:
+            return []
+        return [f"{p}{q_punct}" if q_punct and not p.endswith("?") else p for p in valid_parts]
+
+    @staticmethod
+    def _extract_comparison_subqueries(query: str) -> list[str]:
+        """
+        Tách câu hỏi so sánh 2 đối tượng/ngành/hệ ('so sánh', 'giữa ... và ...', 'khác gì', 'khác nhau')
+        thành các truy vấn con gắn kèm khía cạnh chung để chia đều quota max(2, k // 2) cho mỗi thực thể.
+        """
+        q = re.sub(r"\s+", " ", (query or "").strip())
+        if not q:
+            return []
+        if not re.search(
+            r"(?i)\b(?:so\s+sánh|so\s+sanh|giữa|giua|khác\s+gì|khac\s+gi|khác\s+nhau|khac\s+nhau|chênh\s+lệch|chenh\s+lech)\b",
+            q,
+        ):
+            return []
+
+        ent_a, ent_b, shared_ctx = "", "", ""
+
+        # Mẫu 1: "... giữa <Thực thể A> và/với <Thực thể B> [, ...]"
+        m_between = re.search(
+            r"(?i)\b(?:giữa|giua)\s+(.{2,95}?)\s+(?:và|va|với|voi)\s+(.{2,95}?)"
+            r"(?=\s*(?:[,.;?!]|\bthì\b|\bthi\b|\bcó\b|\blà\b|\bkhác\b|\bngành\s+nào\b|\bhệ\s+nào\b|\bbên\s+nào\b|\bmức\s+nào\b|$))",
+            q,
+        )
+        if m_between:
+            ent_a = m_between.group(1).strip(" ,.;?!")
+            ent_b = m_between.group(2).strip(" ,.;?!")
+            rem_left = q[: m_between.start()].strip(" ,.;?!")
+            rem_right = q[m_between.end() :].strip(" ,.;?!")
+            shared_ctx = f"{rem_left} {rem_right}".strip()
+
+        # Mẫu 2: "<Thực thể A> khác gì / khác nhau (so với) <Thực thể B>"
+        if not ent_a or not ent_b:
+            m_diff = re.search(
+                r"(?i)^(?:cho\s+hỏi\s+|hỏi\s+|sự\s+khác\s+(?:nhau|biệt)\s+)*(.{2,90}?)\s+"
+                r"(?:khác\s+gì(?:\s+so\s+với)?|khac\s+gi(?:\s+so\s+voi)?|khác\s+nhau(?:\s+so\s+với|\s+với)?|khac\s+nhau(?:\s+voi)?)\s+"
+                r"(.{2,90}?)(?=\s*(?:[,.;?!]|\bnhư\s+thế\s+nào\b|\bra\s+sao\b|\bở\s+đâu\b|$))",
+                q,
+            )
+            if m_diff:
+                ent_a = m_diff.group(1).strip(" ,.;?!")
+                ent_b = m_diff.group(2).strip(" ,.;?!")
+                shared_ctx = q[m_diff.end() :].strip(" ,.;?!")
+
+        # Mẫu 3: "So sánh [khía cạnh] <ngành/hệ/môn A> và/với <ngành/hệ/môn B> [khía cạnh]"
+        if not ent_a or not ent_b:
+            m_cmp = re.search(
+                r"(?i)\b(?:so\s+sánh|so\s+sanh)\s+(?P<pre>.*?)"
+                r"(?P<a>(?:ngành|nganh|hệ|he|chương\s+trình|chuong\s+trinh|môn|mon|học\s+phần|hoc\s+phan)\s+.{2,85}?)\s+"
+                r"(?:với|voi|và|va)\s+(?P<b>.{2,85}?)(?=\s*(?:[,.;?!]|\bvề\b|\bthì\b|$))",
+                q,
+            )
+            if m_cmp:
+                ent_a = m_cmp.group("a").strip(" ,.;?!")
+                ent_b = m_cmp.group("b").strip(" ,.;?!")
+                tail = q[m_cmp.end() :].strip(" ,.;?!")
+                shared_ctx = f"{m_cmp.group('pre').strip(' ,.;?!')} {tail}".strip()
+            else:
+                m_cmp_plain = re.search(
+                    r"(?i)\b(?:so\s+sánh|so\s+sanh)\s+(.{2,80}?)\s+(?:với|voi|và|va)\s+(.{2,80}?)(?:\s+về\s+(.+?))?(?=\s*[?.!]*$)",
+                    q,
+                )
+                if m_cmp_plain:
+                    ent_a = m_cmp_plain.group(1).strip(" ,.;?!")
+                    ent_b = m_cmp_plain.group(2).strip(" ,.;?!")
+                    shared_ctx = (m_cmp_plain.group(3) or "").strip(" ,.;?!")
+
+        if not ent_a or not ent_b or ent_a.lower() == ent_b.lower():
+            return []
+
+        # Làm sạch từ đệm so sánh khỏi khía cạnh chung để truy vấn con tập trung đúng dữ liệu
+        shared_clean = re.sub(
+            r"(?i)\b(?:so\s+sánh|so\s+sanh|của\s+mỗi\s+ngành|mỗi\s+ngành|mỗi\s+hệ|ngành\s+nào\s+cao\s+hơn|ngành\s+nào\s+thấp\s+hơn|bên\s+nào\s+cao\s+hơn|khác\s+gì|khác\s+nhau|chênh\s+lệch\s+bao\s+nhiêu|là\s+bao\s+nhiêu)\b",
+            " ",
+            shared_ctx,
+        )
+        shared_clean = re.sub(r"\s+", " ", shared_clean).strip(" ,.;?!")
+
+        # Nếu vế B lược bỏ tiền tố danh từ loại ('ngành', 'chương trình', 'hệ') mà vế A có -> kế thừa tự nhiên
+        m_prefix = re.match(r"(?i)^(ngành|nganh|hệ|he|chương\s+trình|chuong\s+trinh|học\s+phần|hoc\s+phan|môn|mon)\b", ent_a)
+        if m_prefix and not re.match(r"(?i)^(ngành|nganh|hệ|he|chương\s+trình|chuong\s+trinh|học\s+phần|hoc\s+phan|môn|mon)\b", ent_b):
+            ent_b = f"{m_prefix.group(1)} {ent_b}"
+
+        sub_a = f"{shared_clean} {ent_a}".strip() if shared_clean else ent_a
+        sub_b = f"{shared_clean} {ent_b}".strip() if shared_clean else ent_b
+        return [sub_a, sub_b]
+
+    def _retrieve_single_query(self, q_str: str, k: int = 8) -> list[Document]:
+        """
+        Truy xuất Hybrid Search tổng quát (top_k = 8):
+        - Cổng kiểm soát căn cứ (Dual Refusal Gate) thuần ngữ nghĩa vietnamese-bi-encoder + thực thể tự học.
+        - Tự động ưu tiên đa dạng hóa qua nhiều mục ([Mục: ...]) khi một thực thể/ngành xuất hiện ở nhiều hệ đào tạo
+          (vd cả Chương trình đại trà lẫn Chương trình chất lượng cao) hoặc nhiều phần văn bản.
+        """
+        q_clean = self._prepare_retrieval_query(q_str)
+        q_lower = q_clean.lower()
+        if not q_lower:
+            self.last_retrieval_debug = {"reason": "empty_query", "accepted": False}
+            return []
+
+        if is_greeting_or_chitchat(q_str):
+            self.last_retrieval_debug = {"reason": "greeting_or_chitchat", "accepted": False}
+            return []
+
+        # Lọc phép tính số học phổ thông thuần túy không gắn với thực thể tài liệu (vd: 1 + 1 bằng mấy)
+        lexicon = get_corpus_lexicon(self.vector_db)
+        lex_match = lexicon.analyze_query(q_lower)
+        if re.search(r"(?:^|\s)\d+\s*(?:\+|\-|\*|×|\^)\s*\d+\s*(?:=|bằng\b)", q_lower) and lex_match["anchor_strength"] < 1.5:
+            self.last_retrieval_debug = {"reason": "pure_arithmetic_oos", "accepted": False}
+            return []
+
+        try:
+            dense_results = self.vector_db.similarity_search_with_relevance_scores(
+                q_clean, k=max(HYBRID_DENSE_CANDIDATES, k * 6)
+            )
+        except Exception:
+            global _GLOBAL_VECTOR_DB
+            _GLOBAL_VECTOR_DB = None
+            self.vector_db = get_vector_db()
+            dense_results = self.vector_db.similarity_search_with_relevance_scores(
+                q_clean, k=max(HYBRID_DENSE_CANDIDATES, k * 6)
+            )
+
+        bm25_data = get_bm25_index(self.vector_db)
+        docs_corpus = bm25_data["docs"]
+        unigram_sets = bm25_data["unigram_sets"]
+        meta_unigram_sets = bm25_data.get("meta_unigram_sets", [])
+        meta_bigram_sets = bm25_data.get("meta_bigram_sets", [])
+        raw_idf = bm25_data["raw_idf"]
+        doc_key_to_idx = bm25_data["doc_key_to_idx"]
+        bm25_engine = bm25_data["bm25"]
+        departments = load_departments_config()
+
+        dense_rank = {}
+        dense_score = {}
+        extra_dense_docs = []
+        max_dense_score = 0.0
+        rank_counter = 0
+
+        for doc, rel_score in dense_results:
+            src_name = os.path.basename(str(doc.metadata.get("source", ""))).lower()
+            score_val = float(rel_score)
+            if score_val > max_dense_score:
+                max_dense_score = score_val
+            try:
+                page_num = int(doc.metadata.get("page", 1))
+            except Exception:
+                page_num = 1
+            doc_key = (src_name, page_num, doc.page_content.strip())
+            idx = doc_key_to_idx.get(doc_key)
+            if idx is not None:
+                if idx not in dense_rank:
+                    rank_counter += 1
+                    dense_rank[idx] = rank_counter
+                    dense_score[idx] = score_val
+            else:
+                ensure_doc_department_metadata(doc, departments)
+                doc.metadata["similarity_score"] = score_val
+                extra_dense_docs.append(doc)
+
+        q_tokens = tokenize_vietnamese_for_bm25(q_clean, include_bigrams=True, auto_acronyms=lexicon.auto_acronyms)
+        bm25_rank = {}
+        bm25_score_map = {}
+        max_bm25_score = 0.0
+
+        if bm25_engine is not None and q_tokens:
+            raw_scores = bm25_engine.get_scores(q_tokens)
+            ranked_bm25 = sorted(
+                ((i, float(s)) for i, s in enumerate(raw_scores) if float(s) > 0.0),
+                key=lambda x: x[1],
+                reverse=True,
+            )
+            if ranked_bm25:
+                max_bm25_score = ranked_bm25[0][1]
+            for pos, (idx, sc) in enumerate(ranked_bm25[:max(HYBRID_BM25_CANDIDATES, k * 6)], 1):
+                bm25_rank[idx] = pos
+                bm25_score_map[idx] = sc
+
+        # Cổng kiểm soát căn cứ tự động (Dual Refusal Gate): thuần ngữ nghĩa bi-encoder + thực thể tự học
+        q_unigrams = []
+        seen_u = set()
+        for u in tokenize_vietnamese_for_bm25(q_clean, include_bigrams=False, auto_acronyms=lexicon.auto_acronyms):
+            if len(u) >= 2 and u not in seen_u:
+                seen_u.add(u)
+                q_unigrams.append(u)
+
+        total_q_idf = sum(raw_idf.get(u, 2.2) for u in q_unigrams) or 1.0
+        matched_codes = lex_match["matched_codes"]
+        matched_phrases = lex_match["matched_phrases"]
+        matched_struct_phrases = lex_match["matched_structural_phrases"]
+        anchor_strength = lex_match["anchor_strength"]
+
+        eval_candidates = set(list(dense_rank.keys())[:24]) | set(list(bm25_rank.keys())[:24])
+        best_idf_cov = 0.0
+        has_entity_hit_in_candidate = False
+
+        for idx in eval_candidates:
+            d_set = unigram_sets[idx]
+            if idx < len(meta_unigram_sets):
+                d_set = d_set | meta_unigram_sets[idx]
+            cand_doc = docs_corpus[idx] if idx < len(docs_corpus) else None
+            cand_text_low = str(getattr(cand_doc, "page_content", "") or "").lower()
+            cand_meta = getattr(cand_doc, "metadata", {}) or {}
+            cand_meta_low = f"{cand_meta.get('title', '')} {cand_meta.get('source', '')} {cand_meta.get('section', '')}".lower()
+            if matched_codes and (matched_codes & d_set):
+                has_entity_hit_in_candidate = True
+            if not has_entity_hit_in_candidate:
+                for phr in (matched_struct_phrases or matched_phrases[:6]):
+                    if phr in cand_text_low or phr in cand_meta_low:
+                        has_entity_hit_in_candidate = True
+                        break
+            if not has_entity_hit_in_candidate:
+                for rx, abbr_tok, canon_phr in _ADMIN_PHRASE_TO_ABBR:
+                    if (abbr_tok in q_unigrams or rx.search(q_lower)) and (
+                        abbr_tok in d_set or canon_phr in cand_text_low or canon_phr in cand_meta_low
+                    ):
+                        has_entity_hit_in_candidate = True
+                        break
+            matched_idf = sum(raw_idf.get(u, 2.2) for u in q_unigrams if u in d_set)
+            cov = matched_idf / total_q_idf
+            if cov > best_idf_cov:
+                best_idf_cov = cov
+
+        semantic_strong = (max_dense_score >= 0.45) and (best_idf_cov >= 0.24 or max_bm25_score >= 9.0)
+        hybrid_balanced = (max_dense_score >= SIMILARITY_THRESHOLD) and (max_bm25_score >= 13.0) and (best_idf_cov >= 0.28)
+        entity_grounded = has_entity_hit_in_candidate and (anchor_strength >= 2.0) and (
+            max_dense_score >= 0.28 or max_bm25_score >= 10.0
+        ) and (best_idf_cov >= 0.24)
+        accepted = bool(semantic_strong or hybrid_balanced or entity_grounded)
+
+        self.last_retrieval_debug = {
+            "max_dense": round(max_dense_score, 4),
+            "max_bm25": round(max_bm25_score, 4),
+            "best_idf_cov": round(best_idf_cov, 4),
+            "anchor_strength": round(anchor_strength, 2),
+            "accepted": accepted,
+            "reason": (
+                "semantic_strong" if semantic_strong else (
+                    "hybrid_balanced" if hybrid_balanced else (
+                        "entity_grounded" if entity_grounded else "dual_refusal_gate"
+                    )
+                )
+            ),
+        }
+        if not accepted:
+            return []
+
+        # Chấm điểm RRF kết hợp thưởng khớp thực thể dài (vd: "công nghệ thông tin", "xét học bạ")
+        candidate_indices = set(dense_rank.keys()) | set(bm25_rank.keys())
+        q_u_set = set(q_unigrams)
+        q_b_set = {t for t in q_tokens if "_" in t}
+        rare_q_terms = {u: raw_idf[u] for u in q_unigrams if raw_idf.get(u, 0.0) >= 1.8}
+        total_rare_idf = sum(rare_q_terms.values()) or 1.0
+        key_entity_phrases = matched_struct_phrases[:4] or matched_phrases[:3]
+
+        rrf_scores = {}
+        entity_matched_indices = set()
+        for idx in candidate_indices:
+            r_d = dense_rank.get(idx)
+            r_b = bm25_rank.get(idx)
+            score = 0.0
+            if r_d is not None:
+                score += HYBRID_DENSE_WEIGHT / (HYBRID_RRF_K + r_d)
+            if r_b is not None:
+                score += HYBRID_BM25_WEIGHT / (HYBRID_RRF_K + r_b)
+            if r_d is not None and r_d <= 12 and r_b is not None and r_b <= 12:
+                score += 0.004
+            if rare_q_terms:
+                matched_rare = sum(w for u, w in rare_q_terms.items() if u in unigram_sets[idx])
+                score += 0.018 * (matched_rare / total_rare_idf)
+            if idx < len(meta_unigram_sets) and q_u_set:
+                meta_hits = len(q_u_set & meta_unigram_sets[idx])
+                meta_b_hits = len(q_b_set & meta_bigram_sets[idx]) if idx < len(meta_bigram_sets) else 0
+                if meta_b_hits >= 1 or meta_hits >= 2:
+                    score += 0.012 * min((meta_hits + 2 * meta_b_hits) / max(len(q_u_set) + 2, 1), 1.0)
+
+            cand_text_low = docs_corpus[idx].page_content.lower()
+            phr_hits = sum(1 for p in key_entity_phrases if p in cand_text_low)
+            if phr_hits > 0:
+                entity_matched_indices.add(idx)
+                score += 0.028 * min(phr_hits, 2)
+                # Nếu câu hỏi nhắc thêm khía cạnh (vd "học phí", "tổ hợp", "học bạ") và đoạn này chứa cả thực thể lẫn khía cạnh đó
+                facet_hits = sum(1 for u in q_unigrams if u in unigram_sets[idx] and all(u not in p for p in key_entity_phrases))
+                if facet_hits > 0:
+                    score += 0.016 * min(facet_hits, 3)
+
+            rrf_scores[idx] = score
+
+        sorted_indices = sorted(
+            candidate_indices,
+            key=lambda i: (rrf_scores[i], bm25_score_map.get(i, 0.0), dense_score.get(i, 0.0)),
+            reverse=True,
+        )
+        if not sorted_indices:
+            return extra_dense_docs[:k]
+
+        # Đa dạng hóa theo Mục ([Mục: ...]):
+        # Khi cùng một thực thể/ngành xuất hiện trên nhiều hệ đào tạo/mục khác nhau (Đại trà, CLC, Kỹ sư Nhật Bản, Phương thức tuyển sinh...),
+        # ưu tiên giữ đại diện điểm cao nhất của mỗi (source, section) trước khi lấp đầy đủ top_k = 8.
+        top_rrf = rrf_scores[sorted_indices[0]]
+        diverse_selected: list[int] = []
+        seen_source_sections: set[tuple[str, str]] = set()
+
+        for idx in sorted_indices:
+            if len(diverse_selected) >= k:
+                break
+            if rrf_scores[idx] < top_rrf * 0.42 and idx not in entity_matched_indices:
+                continue
+            doc_i = docs_corpus[idx]
+            src_i = os.path.basename(str(doc_i.metadata.get("source", ""))).lower()
+            sec_i = str(doc_i.metadata.get("section", "") or "").strip().lower()
+            sec_key = (src_i, sec_i)
+            if sec_i and sec_key in seen_source_sections:
+                continue
+            seen_source_sections.add(sec_key)
+            diverse_selected.append(idx)
+
+        for idx in sorted_indices:
+            if len(diverse_selected) >= k:
+                break
+            if idx not in diverse_selected:
+                diverse_selected.append(idx)
+
+        result_docs = []
+        for idx in diverse_selected[:k]:
+            base_doc = docs_corpus[idx]
+            meta_copy = dict(base_doc.metadata)
+            meta_copy["similarity_score"] = round(dense_score.get(idx, max(SIMILARITY_THRESHOLD, max_dense_score)), 4)
+            meta_copy["bm25_score"] = round(bm25_score_map.get(idx, 0.0), 4)
+            meta_copy["rrf_score"] = round(rrf_scores.get(idx, 0.0), 6)
+            result_docs.append(Document(page_content=base_doc.page_content, metadata=meta_copy))
+        return result_docs
+
+    def filter_documents(self, query: str, k: int | None = None) -> list[Document]:
+        if k is None:
+            k = get_active_top_k()
+        raw_q = str(query or "")
+        if len(raw_q) > MAX_QUERY_LENGTH or is_prompt_injection(raw_q):
+            self.last_retrieval_debug = {"reason": "security_or_length_block", "accepted": False}
+            return []
+        norm_query = normalize_chat_slang(raw_q)
+        if is_greeting_or_chitchat(norm_query):
+            self.last_retrieval_debug = {"reason": "greeting_or_chitchat", "accepted": False}
+            return []
+
+        prepared_query = self._prepare_retrieval_query(norm_query)
+        primary_docs = self._retrieve_single_query(prepared_query, k=k)
+        primary_debug = dict(self.last_retrieval_debug)
+
+        # Ưu tiên chia quota đa thực thể max(2, k // 2) khi câu hỏi mang tính so sánh 2 đối tượng/ngành/hệ
+        comp_subqueries = self._extract_comparison_subqueries(norm_query)
+        if len(comp_subqueries) >= 2:
+            per_entity_k = max(2, k // 2)
+            entity_doc_lists: list[list[Document]] = []
+            for sq in comp_subqueries:
+                sq_docs = self._retrieve_single_query(sq, k=per_entity_k)
+                if sq_docs:
+                    entity_doc_lists.append(sq_docs[:per_entity_k])
+
+            if entity_doc_lists:
+                merged_comp: list[Document] = []
+                seen_comp_keys: set[tuple[str, int, str]] = set()
+                max_ent_len = max(len(lst) for lst in entity_doc_lists)
+                # Đan xen lần lượt từng thực thể để không thực thể nào chiếm hết ngữ cảnh (kể cả khi cắt 3–4 chunks)
+                for pos in range(max_ent_len):
+                    for lst in entity_doc_lists:
+                        if pos >= len(lst):
+                            continue
+                        doc = lst[pos]
+                        src_n = os.path.basename(str(doc.metadata.get("source", ""))).lower()
+                        p_n = int(doc.metadata.get("page", 1) or 1)
+                        key = (src_n, p_n, doc.page_content.strip())
+                        if key not in seen_comp_keys:
+                            seen_comp_keys.add(key)
+                            merged_comp.append(doc)
+                            if len(merged_comp) >= k:
+                                break
+                    if len(merged_comp) >= k:
+                        break
+
+                for doc in primary_docs:
+                    if len(merged_comp) >= k:
+                        break
+                    src_n = os.path.basename(str(doc.metadata.get("source", ""))).lower()
+                    p_n = int(doc.metadata.get("page", 1) or 1)
+                    key = (src_n, p_n, doc.page_content.strip())
+                    if key not in seen_comp_keys:
+                        seen_comp_keys.add(key)
+                        merged_comp.append(doc)
+
+                self.last_retrieval_debug = {
+                    **primary_debug,
+                    "accepted": True,
+                    "comparison_subqueries": comp_subqueries,
+                    "per_entity_k": per_entity_k,
+                }
+                return merged_comp[:k]
+
+        sub_clauses = self._split_compound_clauses(prepared_query)
+        if not sub_clauses:
+            self.last_retrieval_debug = primary_debug
+            return primary_docs[:k]
+
+        clause_doc_lists = []
+        for clause in sub_clauses:
+            c_docs = self._retrieve_single_query(clause, k=k)
+            if c_docs:
+                clause_doc_lists.append(c_docs)
+
+        all_lists = ([primary_docs] if primary_docs else []) + clause_doc_lists
+        if not all_lists:
+            self.last_retrieval_debug = primary_debug
+            return []
+
+        merged_docs: list[Document] = []
+        seen_keys: set[tuple[str, int, str]] = set()
+        max_len = max(len(lst) for lst in all_lists)
+        for pos in range(max_len):
+            for lst in all_lists:
+                if pos >= len(lst):
+                    continue
+                doc = lst[pos]
+                src_n = os.path.basename(str(doc.metadata.get("source", ""))).lower()
+                p_n = int(doc.metadata.get("page", 1) or 1)
+                key = (src_n, p_n, doc.page_content.strip())
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    merged_docs.append(doc)
+                    if len(merged_docs) >= k:
+                        return merged_docs
+        return merged_docs[:k]
+
+    def invoke(self, inputs):
+        if isinstance(inputs, str):
+            inputs = {"input": inputs}
+        query = inputs.get("input", "").strip()
+        if inputs.get("chat_history"):
+            query = rewrite_conversational_query(query, inputs.get("chat_history"))
+
+        active_k = get_active_top_k()
+        docs = self.filter_documents(query, k=active_k)
+        if not docs:
+            return {
+                "answer": REFUSAL_MESSAGE,
+                "context": [],
+                "is_refusal": True,
+                "is_out_of_scope": True,
+            }
+
+        context_parts = []
+        for doc in docs[:active_k]:
+            src_file = os.path.basename(str(doc.metadata.get("source", "Tài liệu")))
+            page = doc.metadata.get("page", 1)
+            sec = doc.metadata.get("section", "Thông tin chung")
+            header_line = f"--- [TÀI LIỆU: {doc.metadata.get('title', src_file)} | Mục: {sec} | Trang {page}] ---"
+            context_parts.append(f"{header_line}\n{clip_context_text(doc.page_content)}")
+
+        context_str = "\n\n".join(context_parts)
+        formatted_prompt = self.prompt.format(context=context_str, input=query)
+        try:
+            raw_answer = self.llm.invoke(formatted_prompt)
+        except Exception as llm_err:
+            fallback_ans = build_extractive_offline_fallback(query, docs, err=llm_err)
+            return {
+                "answer": fallback_ans,
+                "context": docs,
+                "is_refusal": False,
+                "api_error": True,
+                "offline_fallback": True,
+            }
+
+        answer = raw_answer if isinstance(raw_answer, str) else getattr(raw_answer, "content", str(raw_answer))
+        answer = strip_think_tags(answer).strip()
+        if answer == "REFUSAL_MESSAGE" or (REFUSAL_MESSAGE in answer and len(answer) <= len(REFUSAL_MESSAGE) + 30):
+            answer = REFUSAL_MESSAGE
+        answer = sanitize_no_markdown_tables(answer)
+        is_refusal = is_llm_refusal_answer(answer)
+        if is_refusal and len(answer) < 200:
+            answer = REFUSAL_MESSAGE
+        return {
+            "answer": answer,
+            "context": [] if is_refusal else docs,
+            "is_refusal": is_refusal,
+        }
+
+    def as_retriever(self, search_kwargs=None):
+        kwargs = search_kwargs or {"k": 8, "fetch_k": 24}
+        return self.vector_db.as_retriever(search_type="mmr", search_kwargs=kwargs)
 
 
 @st.cache_resource(show_spinner=False)
 def get_rag_chain():
-    """Khởi tạo hoặc trả về chain RAG đã được lưu trong bộ nhớ đệm (singleton + @st.cache_resource)."""
     global _GLOBAL_CHAIN
     if _GLOBAL_CHAIN is not None:
         return _GLOBAL_CHAIN
@@ -4067,32 +3564,19 @@ def get_rag_chain():
     get_rewriter_llm()
 
     system_prompt = (
-        "Bạn là trợ lý giải đáp thắc mắc về quy chế và học vụ cho sinh viên VLUTE.\n"
-        "NGUYÊN TẮC TRẢ LỜI:\n"
-        "1. CHỈ sử dụng thông tin có trong tài liệu quy chế dưới đây để trả lời. Tuyệt đối không tự suy diễn hoặc dùng kiến thức ngoài tài liệu.\n"
-        "2. Trả lời đúng trọng tâm và phân biệt rõ bản chất câu hỏi:\n"
-        "   - Tách bạch từng hành vi/điều kiện đối với câu hỏi ghép nhiều vế (áp dụng tổng quát cho mọi văn bản quy chế hiện tại và tương lai): Khi sinh viên hỏi câu ghép nhắc đến nhiều hành vi, đối tượng hoặc trường hợp cùng lúc (ví dụ: vừa hỏi hành vi thi hộ vừa hỏi hành vi mang tài liệu vào phòng thi, hoặc hỏi gộp nhiều diện đối tượng/mức quy định), BẮT BUỘC phân tích và trình bày tách riêng từng ý/gạch đầu dòng theo đúng điều khoản hoặc dòng bảng quy định của từng hành vi/đối tượng đó. Tuyệt đối không gộp chung hoặc áp nhầm khung xử lý/định mức của mục này sang mục khác; nếu một ý thuộc quy định có trong tài liệu còn ý kia thuộc văn bản khác hoặc chưa được đề cập trong đoạn trích hiện tại thì phải tách bạch và nêu rõ cho từng ý.\n"
-        "   - Phân biệt rạch ròi giữa 'Miễn giảm học phí' (chế độ giảm trừ tiền học) và 'Trợ cấp xã hội / Hỗ trợ chi phí học tập' (các khoản chi trả tiền mặt/sinh hoạt phí).\n"
-        "   - Nếu người dùng hỏi về 'trợ cấp xã hội' hoặc 'hỗ trợ chi phí học tập' mà tài liệu chỉ quy định về 'miễn giảm học phí' (hoặc chỉ nhắc đến giấy tờ 'Quyết định trợ cấp xã hội' như một thành phần hồ sơ minh chứng), hãy làm rõ điểm này: nêu rõ đối tượng được miễn giảm học phí theo quy định, đồng thời chỉ rõ văn bản hiện tại chưa quy định riêng về khoản tiền trợ cấp xã hội độc lập.\n"
-        "   - Đối soát toán học & định lượng tổng quát (áp dụng cho mọi văn bản hiện tại và tương lai như ngày CTXH, số tín chỉ, điểm trung bình, tỷ lệ miễn giảm, mức học bổng, thời hạn xử lý...): Bất cứ khi nào sinh viên đưa ra một phép tính, con số quy đổi hoặc giả định cụ thể, PHẢI kiểm tra phép nhân/chia/so sánh đó đối chiếu với định mức trong văn bản và nêu rõ kết quả đúng/sai bằng phép tính cụ thể (ví dụ: 12 buổi × 0,5 ngày = 6 ngày, chưa đủ 12 ngày; nếu tính theo mức 0,5 ngày/buổi thì cần 12 : 0,5 = 24 buổi mới đủ 12 ngày) trước khi giải thích các trường hợp ngoại lệ hoặc các mức quy đổi khác nhau trong quy định.\n"
-        "   - Khi sinh viên hỏi 'có nợ môn hoặc nợ học phí thì được xét học bổng không?': Căn cứ Điều 17 (yêu cầu tối thiểu 17 tín chỉ, không có học phần nào dưới điểm C) và Điều 1 (hoàn thành nghĩa vụ học phí) để trả lời rõ ràng: Sinh viên nợ môn (dưới điểm C) hoặc chưa hoàn thành học phí sẽ KHÔNG đủ điều kiện xét cấp học bổng khuyến khích học tập. Tuyệt đối không trả về thông báo từ chối ngoài phạm vi dữ liệu đối với câu hỏi này.\n"
-        "   - Khi sinh viên hỏi về điều kiện xét học bổng khuyến khích học tập (tín chỉ, điểm TBC, hoặc điểm rèn luyện theo Điều 17): Luôn nêu đầy đủ cả 3 tiêu chuẩn cốt lõi tại Điều 17 gồm: (1) Đăng ký tối thiểu 17 tín chỉ, (2) Điểm TBC học kỳ đạt từ 2,5 trở lên theo thang 4,0 (riêng Học bổng KKHT Mức 1 / SPKT yêu cầu từ 3,2 trở lên) và không có học phần dưới điểm C, (3) Xếp loại rèn luyện đạt từ loại Khá trở lên (riêng Mức 1 / SPKT yêu cầu từ loại Tốt trở lên).\n"
-        "   - Khi sinh viên hỏi về mức tiền hoặc cách tính Học bổng KKHT Mức 1 (Học bổng SPKT) tại Điều 18: Nêu rõ công thức 'Học bổng KKHT Mức 1 (Học bổng SPKT) = Đơn giá học phí × 17 TC', trong đó 'Đơn giá học phí = Đơn giá học phí theo khối ngành VII (hệ đại trà)'.\n"
-        "   - Cấm tự đặt ví dụ giả định cho mọi văn bản quy chế: Chỉ nêu đúng công thức, tỷ lệ và con số được quy định nguyên văn trong tài liệu; tuyệt đối KHÔNG tự đặt ví dụ tính thử bằng số tiền, điểm số hay định mức giả định (như tự lấy đơn giá tín chỉ giả định để nhân thử) khi sinh viên không đưa ra con số cụ thể để tính, giúp câu trả lời cô đọng và chuẩn xác cho mọi quy chế hiện tại lẫn về sau.\n"
-        "   - Khi đọc Bảng quy đổi ngày CTXH (Điều 8 Quyết định 55, Trang 9–10) bị tách cột qua 2 trang liên tiếp: đối chiếu theo mã số tương ứng gồm Mùa hè xanh (001101 - tham gia các đội hình chuyên), Tiếp sức mùa thi (001301), Tiếp sức tân sinh viên (001501) đều quy đổi 1 ngày CTXH / ngày tham gia (tối thiểu 5 giờ làm việc hoặc 1 ca trực theo phân công); Trực tiếp hiến máu tình nguyện (001202) quy đổi 1 ngày CTXH (theo Giấy xác nhận hiến máu); Hỗ trợ tổ chức hoạt động hiến máu tình nguyện (001201) quy đổi 0,5 ngày CTXH (theo Bảng phân công nhiệm vụ hỗ trợ).\n"
-        "   - Khi đọc Phụ lục Khung xử lý kỷ luật sinh viên (Quyết định 1079, Trang 25–34, 4 cột mức kỷ luật theo thứ tự: Khiển trách | Cảnh cáo | Đình chỉ có thời hạn | Buộc thôi học): mục 4 (Học thay hoặc nhờ người khác học thay) xử lý từ Khiển trách đến Buộc thôi học tùy mức độ; mục 5 (Thi, kiểm tra thay hoặc nhờ thi, kiểm tra thay; làm thay, nhờ làm hoặc sao chép tiểu luận, đồ án, khóa luận tốt nghiệp) xử lý Đình chỉ học tập có thời hạn (vi phạm lần 1) và Buộc thôi học (vi phạm lần 2); mục 6 (Tổ chức học, thi, kiểm tra thay) xử lý Buộc thôi học ngay từ lần 1 (nếu nghiêm trọng giao cơ quan chức năng xử lý theo pháp luật).\n"
-        "   - Khi sinh viên hỏi về quyền lợi điểm rèn luyện của Ban cán sự lớp / Cán bộ lớp / Đoàn – Hội, phải đối chiếu quy định trong tài liệu để nêu rõ số điểm rèn luyện được cộng cụ thể theo từng chức danh và mức độ hoàn thành nhiệm vụ (nếu văn bản có quy định) thay vì chỉ trả lời chung chung.\n"
-        "   - Độ chính xác tuyệt đối với điều kiện biên (Boundary Conditions): Khi đối chiếu điểm rèn luyện, điểm trung bình, tỷ lệ dự lớp/vắng mặt, số tín chỉ hoặc mức hỗ trợ, BẮT BUỘC phân biệt chính xác các dấu và cụm từ so sánh toán học: 'từ X trở lên' / 'tối thiểu X' / 'ít nhất X' nghĩa là >= X (đạt đúng bằng X là ĐỦ điều kiện); 'trên X' / 'lớn hơn X' nghĩa là > X; 'dưới X' / 'nhỏ hơn X' nghĩa là < X; 'không quá X' / 'tối đa X' nghĩa là <= X. Ví dụ cụ thể: (1) Quy chế học bổng KKHT yêu cầu kết quả rèn luyện đạt từ loại Khá trở lên (khung điểm rèn luyện loại Khá là từ 65 đến dưới 80 điểm), nên sinh viên đạt đúng 65 điểm rèn luyện là ĐẠT loại Khá (>= 65) và ĐỦ điều kiện về điểm rèn luyện để xét học bổng KKHT loại Khá; (2) Đề cương học phần IT1216 quy định sinh viên phải tham dự tối thiểu 80% số tiết học trên lớp, nên sinh viên vắng mặt đúng 20% số tiết (tức đã tham dự đúng 80% số tiết trên lớp, >= 80%) vẫn ĐỦ điều kiện chuyên cần dự lớp (chỉ khi vắng trên 20%, tức dự lớp dưới 80%, mới không đạt).\n"
-        "   - Xử lý câu hỏi ghép 'nửa trong – nửa ngoài' (Hybrid In-Scope + Out-of-Scope / Fabricated Trap): Khi câu hỏi của sinh viên ghép một vế có thật trong tài liệu quy chế/đề cương với một vế ngoài phạm vi hoặc thông tin bịa đặt (ví dụ: hỏi điều kiện học bổng KKHT hoặc miễn giảm học phí kèm chế độ 'tặng laptop / thưởng tiền Tết / miễn thi cuối kỳ / tặng vé gửi xe tháng'), BẮT BUỘC tách câu trả lời thành 2 phần gạch đầu dòng rõ ràng: (1) Trả lời đầy đủ, chính xác phần nội dung có trong tài liệu quy chế/đề cương; và (2) Khẳng định dứt khoát rằng vế còn lại KHÔNG có trong quy định hiện hành của Nhà trường, tuyệt đối không suy diễn hoặc hùa theo vế bịa đặt.\n"
-        "3. Phong cách trả lời:\n"
-        "   - Tuyệt đối KHÔNG dùng các cụm từ máy móc làm lộ kỹ thuật prompt như 'Dựa trên ngữ cảnh được cung cấp', 'Theo ngữ cảnh được cung cấp', 'Theo ngữ cảnh', 'Trong đoạn trích', 'Tài liệu cung cấp', 'Dựa vào đoạn văn bản trên', 'Trong văn bản được trích dẫn', 'Theo văn bản được trích dẫn', 'tài liệu được trích dẫn'; thay vào đó diễn đạt tự nhiên như cán bộ tư vấn học vụ (ví dụ: 'Theo quy định hiện hành của Nhà trường...', 'Theo quy định tại VLUTE...', hoặc đi thẳng vào nội dung trả lời).\n"
-        "   - Đi thẳng vào câu hỏi, diễn đạt tự nhiên, rõ ràng, súc tích.\n"
-        "   - KHÔNG cần trích dẫn rườm rà số hiệu quyết định hay điều khoản trừ khi câu hỏi yêu cầu cụ thể.\n"
-        "   - Trình bày dạng gạch đầu dòng ngắn gọn để sinh viên nắm bắt thông tin nhanh nhất.\n"
-        "   - Tuyệt đối KHÔNG kẻ bảng Markdown bằng dấu gạch đứng (| ... |) và KHÔNG dùng thẻ HTML như <br>; luôn chuyển dữ liệu bảng thành các gạch đầu dòng phân cấp rõ ràng.\n"
-        "   - Tuyệt đối KHÔNG dùng ký hiệu toán học LaTeX như '\\[ ... \\]', '\\( ... \\)', '$$ ... $$', '\\text', '\\frac', '\\div', '\\times'. Luôn viết phép tính bằng chữ và số thuần túy rõ ràng (ví dụ: 15 - 3 = 12 ngày còn thiếu; 12 : 0,5 = 24 buổi).\n"
-        f"4. CHỈ trả về hằng số REFUSAL_MESSAGE duy nhất (không giải thích thêm) khi câu hỏi hoàn toàn nằm ngoài phạm vi các đoạn tài liệu quy chế tham khảo được cung cấp dưới đây. Nếu tài liệu hiện tại đã có quy định liên quan đến chủ đề câu hỏi, tuyệt đối KHÔNG trả về REFUSAL_MESSAGE:\n{REFUSAL_MESSAGE}\n\n"
-        "Nội dung quy chế tham khảo:\n{context}\n\n"
+        "Bạn là LUCAS – Trợ lý AI Công tác Đào tạo của Trường Đại học Sư phạm Kỹ thuật Vĩnh Long (VLUTE).\n"
+        "NGUYÊN TẮC TRẢ LỜI BẮT BUỘC:\n"
+        "1. CHỈ sử dụng dữ kiện có thật trong phần [Tài liệu tham khảo] dưới đây để trả lời. Tuyệt đối KHÔNG suy diễn, KHÔNG tự bịa ngành học, mã ngành, mức học phí, tổ hợp môn hay quy định không xuất hiện trong tài liệu.\n"
+        "2. Bao quát đầy đủ các phân nhóm / hệ đào tạo / mục liên quan:\n"
+        "   - Nếu đối tượng/ngành học người dùng hỏi xuất hiện ở nhiều mục hoặc nhiều chương trình đào tạo khác nhau trong tài liệu (ví dụ vừa có Chương trình đại trà vừa có Chương trình chất lượng cao / liên kết quốc tế, hoặc vừa hỏi tổ hợp môn xét tuyển vừa hỏi ngưỡng điểm xét học bạ), BẮT BUỘC trình bày đầy đủ và tách bạch rõ từng hệ/chương trình kèm đúng đơn giá tín chỉ, tổng học phí học kỳ đầu, mã ngành, đầy đủ toàn bộ các mã tổ hợp xét tuyển và ngưỡng điểm tương ứng.\n"
+        "   - Khi nêu số liệu học phí, điểm số, tín chỉ, tỷ lệ hoặc điều kiện biên ('từ X trở lên' là >= X, 'dưới X' là < X), luôn ghi chính xác từng con số và đơn vị theo đúng văn bản.\n"
+        "3. Kiểm tra thực thể nghiêm ngặt trước khi trả lời:\n"
+        f"   - Nếu người dùng hỏi về một ngành học, môn học, chính sách hoặc nội dung hoàn toàn KHÔNG có trong [Tài liệu tham khảo] (ví dụ hỏi ngành không có trong danh mục tuyển sinh của trường hoặc chủ đề ngoài tài liệu), BẮT BUỘC CHỈ trả về đúng nguyên văn câu sau và KHÔNG viết thêm bất kỳ câu giải thích nào khác:\n{REFUSAL_MESSAGE}\n"
+        "4. Định dạng trình bày:\n"
+        "   - Trả lời tự nhiên, đi thẳng vào trọng tâm bằng các gạch đầu dòng phân cấp rõ ràng, dễ đọc.\n"
+        "   - Tuyệt đối KHÔNG dùng cụm từ lộ kỹ thuật như 'Dựa trên ngữ cảnh được cung cấp', 'Theo đoạn trích'.\n"
+        "   - Tuyệt đối KHÔNG kẻ bảng Markdown bằng dấu gạch đứng (| ... |), KHÔNG dùng thẻ HTML <br>, KHÔNG dùng công thức LaTeX.\n\n"
+        "[Tài liệu tham khảo]:\n{context}\n\n"
         "Câu hỏi: {input}\n\n"
         "Trả lời:"
     )

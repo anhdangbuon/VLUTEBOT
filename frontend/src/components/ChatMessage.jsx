@@ -2,7 +2,6 @@ import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Lightbulb } from "lucide-react";
 import ReactMarkdown from "react-markdown";
-import ContactCard from "./ContactCard.jsx";
 
 const FM_EASE_OUT = [0.22, 1, 0.36, 1];
 const FM_SPRING = { type: "spring", stiffness: 360, damping: 28 };
@@ -160,7 +159,7 @@ export default function ChatMessage({
                 <span className="typing-dot typing-dot-3" />
               </div>
               <span className="text-[0.88rem] text-[#00703c] italic font-medium whitespace-nowrap">
-                Lucas đang tra cứu quy chế VLUTE...
+                Lucas đang tra cứu văn bản Nhà trường...
               </span>
             </div>
           ) : (
@@ -177,8 +176,8 @@ export default function ChatMessage({
                     className="inline-flex items-center bg-[#e8f5e9] text-[#2e7d32] text-[13px] font-semibold px-3 py-1 rounded-[16px] mb-2"
                   >
                     {message.elapsedTime != null
-                      ? `✅ Đã đối soát thành công (${message.elapsedTime}s) - Được trích từ quy chế liên quan`
-                      : "✅ Đã đối soát thành công - Được trích từ quy chế liên quan"}
+                      ? `✅ Đã đối soát thành công (${message.elapsedTime}s) - Trích xuất từ văn bản Nhà trường`
+                      : "✅ Đã đối soát thành công - Trích xuất từ văn bản Nhà trường"}
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -194,13 +193,6 @@ export default function ChatMessage({
                   {convertPipeTablesToBullets(message.content)}
                 </ReactMarkdown>
               </div>
-
-              {message.contact && !message.isRefusal && (
-                <ContactCard
-                  contact={message.contact}
-                  disableAnimation={Boolean(message.isWelcome)}
-                />
-              )}
             </>
           )}
         </div>

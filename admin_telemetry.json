@@ -1,0 +1,654 @@
+{
+  "file_stats": {},
+  "events": [
+    {
+      "id": "evt-1796182692960",
+      "timestamp": "2026-12-02 10:38:12",
+      "action": "delete",
+      "filenames": [
+        "QĐ 979 BAN HANH QUY CHE BAO DAM AN TOAN THONG TIN AN NINH MANG.pdf",
+        "BM-DT-04_IT1216_PHAN_MEM_MA_NGUON_MO (2026).docx",
+        "QUY TRÌNH HOÀN TRẢ HỌC PHÍ THỪA CHO SINH VIÊN.pdf",
+        "TT TUYEN SINH - HOC PHI DU KIEN 3.3.26.pdf",
+        "QD 201 Quy dinh xet thi dua khen thuong hoc bong TCHT cho sv he chinh quy.pdf",
+        "QD BAN HANH QD CHE DO CS MGHP HO TRO CPHT SV DH CQ 2025.pdf",
+        "QUYẾT ĐỊNH VV BAN HANH QD CTSV ĐỐI VỚI CHƯƠNG TRÌNH ĐÀO TẠO ĐẠI HỌC CHÍNH QUY 2025.pdf",
+        "QUYẾT ĐỊNH VV BAN HÀNH QUY ĐỊNH CHUẨN THAM GIA CÁC HOẠT ĐỘNG CTXH ĐỐI VỚI SV HỆ ĐẠI HỌC CQ VÀ QL CÁC HOẠT ĐỘNG CTXH_0001.pdf",
+        "Quy tắc ứng xử_2023.pdf"
+      ],
+      "chunks_count": 425,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 0.02,
+      "total_sec": 0.02,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1796135106858",
+      "timestamp": "2026-12-01 21:25:06",
+      "action": "delete",
+      "filenames": [
+        "BMĐT26_261b_TC112B_6_tructiep_30_11_2026.xlsx"
+      ],
+      "chunks_count": 0,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 6.7,
+      "total_sec": 7.1,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1796132683990",
+      "timestamp": "2026-12-01 20:44:43",
+      "action": "upload",
+      "filenames": [
+        "BMĐT26_261b_TC112B_6_tructiep_30_11_2026.xlsx"
+      ],
+      "chunks_count": 23,
+      "parse_ocr_sec": 4.16,
+      "embed_sec": 20.42,
+      "lexicon_sec": 7.39,
+      "total_sec": 32.09,
+      "new_codes": [
+        "TC112B"
+      ],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": [
+        "Giáo dục thể chất 3 - Cầu lông 2",
+        "HỌ VÀ TÊN Mã lớp Điểm các bài thực hành",
+        "261b_TC112B_6_tructiep: Điểm học phần",
+        "HỌ VÀ TÊN Mã lớp CC",
+        "Trương Minh Tới 1OTO24A3",
+        "Đoàn Thanh Bình 1OTO24A3",
+        "Lê Tấn Phát 1OTO24A4",
+        "Lê Văn Khương Duy 1DDT24A",
+        "Lê Tài 1DDT24A",
+        "Lê Hùng Thái 1DDT24A",
+        "Lưu Thái Toàn 1CTT24A1",
+        "Ngô Thanh Tuấn 1CTT24A1",
+        "Đặng Hữu Quốc Thịnh 1CTT24A1",
+        "Nguyễn Chí Tiến 1CTT24A2",
+        "Phạm Thị Mai Diệu 1CTP24A",
+        "Trần Thị Anh Thư 1CTP24A",
+        "Nguyễn Thị Yến San 1CTP24A",
+        "Dương Nguyễn Hạnh Thứ 1CTP24A",
+        "Nguyễn Yến Nhi 1CTP24A",
+        "Phạm Phước Tiến 1CDT24A",
+        "Cao Bảo Trong 1CDT24A",
+        "Võ Tấn Phát 1CCK24A",
+        "Nguyễn Trọng Phúc 1KTN24A",
+        "Lê Minh Phú Cường 1KTN24A",
+        "Tiền Văn Đông 1KTN24A",
+        "Bùi Duy Bình 1LAW24A",
+        "Phạm Nhựt Ngọc Ngân 1LAW24A",
+        "Huỳnh Nguyễn Anh Thư 1QDL24A",
+        "Huỳnh Ngọc Thảo 1QDL24A",
+        "Nguyễn Thị Ngọc Trang 1KHH24A",
+        "Nguyễn Thành Đạt 1OTD24A",
+        "Nguyễn Thị Diễm Ngọc 1DPT24A",
+        "Nguyễn Duy Khánh 1DPT24A",
+        "Nguyễn Anh Tường 1DPT24A",
+        "Trần Tuấn Tài 1DPT24A",
+        "Phạm Thanh Hữu Phương 8OTO24A",
+        "Trần Trọng Kha 8OTO24A",
+        "Lê Thành Lợi 8DDT24A",
+        "Nguyễn Triệu Tâm 1DDT25A1",
+        "Lê Hoài Ân 1BTY25A1"
+      ]
+    },
+    {
+      "id": "evt-1795867762746",
+      "timestamp": "2026-11-28 19:09:22",
+      "action": "delete",
+      "filenames": [
+        "dup_check (1).txt",
+        "dup_check.txt"
+      ],
+      "chunks_count": 0,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 3.75,
+      "total_sec": 4.0,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795867733842",
+      "timestamp": "2026-11-28 19:08:53",
+      "action": "upload",
+      "filenames": [
+        "dup_check.txt"
+      ],
+      "chunks_count": 2,
+      "parse_ocr_sec": 0.01,
+      "embed_sec": 0.41,
+      "lexicon_sec": 3.81,
+      "total_sec": 4.45,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795867676810",
+      "timestamp": "2026-11-28 19:07:56",
+      "action": "upload",
+      "filenames": [
+        "dup_check (1).txt"
+      ],
+      "chunks_count": 2,
+      "parse_ocr_sec": 0.01,
+      "embed_sec": 0.36,
+      "lexicon_sec": 4.57,
+      "total_sec": 5.01,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795867255658",
+      "timestamp": "2026-11-28 19:00:55",
+      "action": "upload",
+      "filenames": [
+        "dup_check.txt"
+      ],
+      "chunks_count": 2,
+      "parse_ocr_sec": 0.04,
+      "embed_sec": 0.53,
+      "lexicon_sec": 4.34,
+      "total_sec": 4.97,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [
+        "Nội dung thử nghiệm"
+      ],
+      "new_terms": [
+        "Nội dung thử nghiệm",
+        "Thông báo kiểm thử xử lý tệp trùng tên"
+      ]
+    },
+    {
+      "id": "evt-1795862797480",
+      "timestamp": "2026-11-28 17:46:37",
+      "action": "delete",
+      "filenames": [
+        "queue_test_1.txt",
+        "queue_test_2.csv"
+      ],
+      "chunks_count": 4,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 4.36,
+      "total_sec": 4.37,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862751715",
+      "timestamp": "2026-11-28 17:45:51",
+      "action": "upload",
+      "filenames": [
+        "queue_test_2.csv"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.01,
+      "embed_sec": 0.31,
+      "lexicon_sec": 3.77,
+      "total_sec": 4.11,
+      "new_codes": [
+        "ZZ9901",
+        "ZZ9902"
+      ],
+      "new_acronyms": [
+        "ttktht → thực tập kiểm thử hệ thống",
+        "cđhttt → chuyên đề hệ thống thông tin"
+      ],
+      "new_sections": [
+        "Thời gian thực hiện",
+        "Đối tượng áp dụng"
+      ],
+      "new_terms": [
+        "Thực tập kiểm thử hệ thống",
+        "Chuyên đề hệ thống thông tin",
+        "Thời gian thực hiện",
+        "Thông báo kế hoạch đăng ký học phần hè năm 2027"
+      ]
+    },
+    {
+      "id": "evt-1795862747496",
+      "timestamp": "2026-11-28 17:45:47",
+      "action": "upload",
+      "filenames": [
+        "queue_test_1.txt"
+      ],
+      "chunks_count": 3,
+      "parse_ocr_sec": 0.01,
+      "embed_sec": 0.55,
+      "lexicon_sec": 0.0,
+      "total_sec": 0.59,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862509383",
+      "timestamp": "2026-11-28 17:41:49",
+      "action": "delete",
+      "filenames": [
+        "_batch_del_1.txt",
+        "_batch_del_2.txt",
+        "_nested_e2e_khmt.txt"
+      ],
+      "chunks_count": 3,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 5.33,
+      "total_sec": 5.35,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862503556",
+      "timestamp": "2026-11-28 17:41:43",
+      "action": "upload",
+      "filenames": [
+        "_batch_del_2.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.18,
+      "lexicon_sec": 5.0,
+      "total_sec": 5.22,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862498250",
+      "timestamp": "2026-11-28 17:41:38",
+      "action": "upload",
+      "filenames": [
+        "_batch_del_1.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.01,
+      "embed_sec": 0.26,
+      "lexicon_sec": 0.0,
+      "total_sec": 0.34,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862496741",
+      "timestamp": "2026-11-28 17:41:36",
+      "action": "upload",
+      "filenames": [
+        "_nested_e2e_khmt.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.02,
+      "embed_sec": 0.33,
+      "lexicon_sec": 5.1,
+      "total_sec": 5.49,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862304537",
+      "timestamp": "2026-11-28 17:38:24",
+      "action": "delete",
+      "filenames": [
+        "_batch_del_2.txt",
+        "_batch_del_1.txt",
+        "_nested_e2e_khmt.txt"
+      ],
+      "chunks_count": 3,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 7.35,
+      "total_sec": 7.36,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862295688",
+      "timestamp": "2026-11-28 17:38:15",
+      "action": "upload",
+      "filenames": [
+        "_batch_del_2.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.04,
+      "embed_sec": 0.74,
+      "lexicon_sec": 7.02,
+      "total_sec": 7.88,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862287430",
+      "timestamp": "2026-11-28 17:38:07",
+      "action": "upload",
+      "filenames": [
+        "_batch_del_1.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.04,
+      "embed_sec": 0.76,
+      "lexicon_sec": 0.0,
+      "total_sec": 0.9,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795862283948",
+      "timestamp": "2026-11-28 17:38:03",
+      "action": "upload",
+      "filenames": [
+        "_nested_e2e_khmt.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.11,
+      "embed_sec": 0.87,
+      "lexicon_sec": 6.74,
+      "total_sec": 7.91,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795860270713",
+      "timestamp": "2026-11-28 17:04:30",
+      "action": "delete",
+      "filenames": [
+        "queue_test_1.txt",
+        "queue_test_2.csv"
+      ],
+      "chunks_count": 0,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 6.93,
+      "total_sec": 7.29,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795860176175",
+      "timestamp": "2026-11-28 17:02:56",
+      "action": "upload",
+      "filenames": [
+        "queue_test_2.csv"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.05,
+      "embed_sec": 1.16,
+      "lexicon_sec": 6.88,
+      "total_sec": 8.16,
+      "new_codes": [
+        "ZZ9901",
+        "ZZ9902"
+      ],
+      "new_acronyms": [
+        "ttktht → thực tập kiểm thử hệ thống",
+        "cđhttt → chuyên đề hệ thống thông tin"
+      ],
+      "new_sections": [
+        "Thời gian thực hiện",
+        "Đối tượng áp dụng"
+      ],
+      "new_terms": [
+        "Thực tập kiểm thử hệ thống",
+        "Chuyên đề hệ thống thông tin",
+        "Thời gian thực hiện",
+        "Thông báo kế hoạch đăng ký học phần hè năm 2027"
+      ]
+    },
+    {
+      "id": "evt-1795860156740",
+      "timestamp": "2026-11-28 17:02:36",
+      "action": "upload",
+      "filenames": [
+        "queue_test_1.txt"
+      ],
+      "chunks_count": 3,
+      "parse_ocr_sec": 0.05,
+      "embed_sec": 1.18,
+      "lexicon_sec": 0.0,
+      "total_sec": 1.29,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795860001924",
+      "timestamp": "2026-11-28 17:00:01",
+      "action": "delete",
+      "filenames": [
+        "_tmp_e2e_3.txt"
+      ],
+      "chunks_count": 0,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 6.29,
+      "total_sec": 6.8,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795859994888",
+      "timestamp": "2026-11-28 16:59:54",
+      "action": "delete",
+      "filenames": [
+        "_tmp_e2e_1.txt",
+        "_tmp_e2e_2.csv"
+      ],
+      "chunks_count": 0,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 6.29,
+      "total_sec": 6.59,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795859986404",
+      "timestamp": "2026-11-28 16:59:46",
+      "action": "upload",
+      "filenames": [
+        "_tmp_e2e_3.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.03,
+      "embed_sec": 0.95,
+      "lexicon_sec": 7.52,
+      "total_sec": 8.56,
+      "new_codes": [
+        "EE8801",
+        "EE8802"
+      ],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795859977384",
+      "timestamp": "2026-11-28 16:59:37",
+      "action": "upload",
+      "filenames": [
+        "_tmp_e2e_2.csv"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.05,
+      "embed_sec": 0.95,
+      "lexicon_sec": 0.0,
+      "total_sec": 1.07,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795859976022",
+      "timestamp": "2026-11-28 16:59:36",
+      "action": "upload",
+      "filenames": [
+        "_tmp_e2e_1.txt"
+      ],
+      "chunks_count": 1,
+      "parse_ocr_sec": 0.07,
+      "embed_sec": 0.87,
+      "lexicon_sec": 0.0,
+      "total_sec": 1.03,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795859340465",
+      "timestamp": "2026-11-28 16:49:00",
+      "action": "rebuild",
+      "filenames": [
+        "BM-DT-04_IT1216_PHAN_MEM_MA_NGUON_MO (2026).docx",
+        "QD 201 Quy dinh xet thi dua khen thuong hoc bong TCHT cho sv he chinh quy.pdf",
+        "QD BAN HANH QD CHE DO CS MGHP HO TRO CPHT SV DH CQ 2025.pdf",
+        "QUY TRÌNH HOÀN TRẢ HỌC PHÍ THỪA CHO SINH VIÊN.pdf",
+        "QUYẾT ĐỊNH VV BAN HANH QD CTSV ĐỐI VỚI CHƯƠNG TRÌNH ĐÀO TẠO ĐẠI HỌC CHÍNH QUY 2025.pdf",
+        "QUYẾT ĐỊNH VV BAN HÀNH QUY ĐỊNH CHUẨN THAM GIA CÁC HOẠT ĐỘNG CTXH ĐỐI VỚI SV HỆ ĐẠI HỌC CQ VÀ QL CÁC HOẠT ĐỘNG CTXH_0001.pdf",
+        "Quy tắc ứng xử_2023.pdf",
+        "QĐ 979 BAN HANH QUY CHE BAO DAM AN TOAN THONG TIN AN NINH MANG.pdf",
+        "TT TUYEN SINH - HOC PHI DU KIEN 3.3.26.pdf"
+      ],
+      "chunks_count": 425,
+      "parse_ocr_sec": 224.42,
+      "embed_sec": 209.16,
+      "lexicon_sec": 1.92,
+      "total_sec": 498.46,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    },
+    {
+      "id": "evt-1795859054901",
+      "timestamp": "2026-11-28 16:44:14",
+      "action": "upload",
+      "filenames": [
+        "QĐ 979 BAN HANH QUY CHE BAO DAM AN TOAN THONG TIN AN NINH MANG.pdf"
+      ],
+      "chunks_count": 49,
+      "parse_ocr_sec": 3.23,
+      "embed_sec": 56.08,
+      "lexicon_sec": 7.44,
+      "total_sec": 66.8,
+      "new_codes": [
+        "QH15",
+        "2016/NĐ",
+        "2016/NĐ-CP",
+        "2017/TT-BTTTT",
+        "2022/NĐ-CP",
+        "2022/TT-BTTTT",
+        "269/QĐ-ĐHSPKTVL",
+        "3238/QĐ-BGDĐT",
+        "979/QĐ-ĐHSPKTVL"
+      ],
+      "new_acronyms": [
+        "ptpm → phát triển phần mềm",
+        "qđvec → quy định về email cá",
+        "tnvnth → thử nghiệm và nghiệm thu hệ",
+        "sdeđmđ → sử dụng email đúng mục đích",
+        "tncpqt → trách nhiệm của phòng quản trị",
+        "xdvcbq → xây dựng và công bố quy"
+      ],
+      "new_sections": [
+        "> Điều 22. Xây dựng và công bố Quy",
+        "> Điều 23. Rà soát, cập nhật, bổ",
+        "Bảo đảm an toàn thông tin, an ninh",
+        "Nguyên tắc",
+        "Nguyên tắc > 3. Sử dụng email đúng mục đích",
+        "Nguyên tắc > 5. Quy định về email cá",
+        "QUY ĐỊNH CHUNG > Điều 2. Giải thích từ ngữ",
+        "QUY ĐỊNH CHUNG > Điều 4. Những hành vi nghiêm",
+        "Tổ chức thực hiện bảo đảm an toàn thông tin, an ninh",
+        "ềm, tài liệu"
+      ],
+      "new_terms": [
+        "Phạm vi điều chỉnh và đối tượng",
+        "Mục tiêu, nguyên tắc bảo đảm an toàn thông tin, an",
+        "Quản lý nguồn nhân lực về an toàn thông tin",
+        "ềm, tài liệu",
+        "Bảo đảm an toàn thông tin, an ninh",
+        "Phát triển phần mềm",
+        "Thử nghiệm và nghiệm thu hệ",
+        "Quản lý an toàn mạng và giám sát hệ",
+        "Quản lý an toàn máy chủ và ứng",
+        "Quản lý an toàn dữ liệu và sao lưu",
+        "Quản lý an toàn người sử dụng đầu",
+        "Quản lý rủi ro an toàn thông tin, an ninh",
+        "Quản lý an toàn email và trao đổi thông",
+        "Nguyên tắc",
+        "Sử dụng email đúng mục đích",
+        "Quy định về email cá",
+        "Tổ chức thực hiện bảo đảm an toàn thông tin, an ninh",
+        "Trách nhiệm của Phòng Quản trị",
+        "Trách nhiệm của các đơn vị trực",
+        "Trách nhiệm của người sử dụng hệ thống",
+        "Xây dựng và công bố Quy",
+        "Rà soát, cập nhật, bổ"
+      ]
+    },
+    {
+      "id": "evt-1795858978034",
+      "timestamp": "2026-11-28 16:42:58",
+      "action": "delete",
+      "filenames": [
+        "QĐ 979 BAN HANH QUY CHE BAO DAM AN TOAN THONG TIN AN NINH MANG.pdf"
+      ],
+      "chunks_count": 0,
+      "parse_ocr_sec": 0.0,
+      "embed_sec": 0.0,
+      "lexicon_sec": 7.32,
+      "total_sec": 8.37,
+      "new_codes": [],
+      "new_acronyms": [],
+      "new_sections": [],
+      "new_terms": []
+    }
+  ],
+  "folder_labels": {},
+  "latest_ingest_time_sec": 32.09
+}

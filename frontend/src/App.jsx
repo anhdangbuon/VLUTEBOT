@@ -1,18 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowDown, Menu, SendHorizontal } from "lucide-react";
+import AdminDashboard from "./components/AdminDashboard.jsx";
 import ChatMessage from "./components/ChatMessage.jsx";
 import HeroHeader from "./components/HeroHeader.jsx";
 import Sidebar from "./components/Sidebar.jsx";
 import WelcomePrompts from "./components/WelcomePrompts.jsx";
 
 const DEFAULT_WELCOME_CONTENT =
-  "**Xin chào! Mình là Lucas** – trợ lý hỗ trợ tra cứu Quy chế Đào tạo & Quy định sinh viên VLUTE.\n\nBạn có thể chọn nhanh một trong các câu hỏi gợi ý bên dưới hoặc nhập trực tiếp thắc mắc về học bổng, miễn giảm học phí, công tác xã hội, kỷ luật hay học vụ!";
+  "**Xin chào! Mình là Lucas** – Trợ lý AI Công tác Đào tạo VLUTE.\n\nBạn có thể chọn nhanh một câu hỏi gợi ý bên dưới hoặc nhập trực tiếp thắc mắc về thông tin tuyển sinh, tổ hợp xét tuyển, học phí dự kiến, chương trình đào tạo, đề cương học phần hay quy định học vụ!";
 
 const DEFAULT_PLACEHOLDER =
-  "Hỏi về quy chế đào tạo, học bổng, học phí, học vụ VLUTE...";
+  "Hỏi về tuyển sinh, tổ hợp môn, học phí, chương trình đào tạo, học vụ VLUTE...";
 
 const FM_EASE_OUT = [0.22, 1, 0.36, 1];
+
+function detectRouteMode() {
+  if (typeof window === "undefined") return "chat";
+  const path = window.location.pathname.toLowerCase();
+  return path === "/admin" || path.startsWith("/admin/") ? "admin" : "chat";
+}
 
 function makeInitialMessages(welcomeContent = DEFAULT_WELCOME_CONTENT) {
   return [
@@ -34,6 +41,7 @@ function makeInitialMessages(welcomeContent = DEFAULT_WELCOME_CONTENT) {
 }
 
 export default function App() {
+  const [routeMode, setRouteMode] = useState(detectRouteMode);
   const [initData, setInitData] = useState(null);
   const [welcomePrompts, setWelcomePrompts] = useState([]);
   const [shuffleCount, setShuffleCount] = useState(0);
@@ -61,6 +69,65 @@ export default function App() {
   const scrollRafRef = useRef(null);
   const abortControllerRef = useRef(null);
   const textareaRef = useRef(null);
+
+  const loadPortalInit = useCallback(() => {
+    fetch("/api/init")
+      .then((res) => res.json())
+      .then((data) => {
+        setInitData(data);
+        if (Array.isArray(data.prompts)) {
+          setWelcomePrompts(data.prompts);
+        }
+        if (data.welcome_content) {
+          setMessages((prev) =>
+            prev.length === 1 && prev[0].isWelcome
+              ? [{ ...prev[0], content: data.welcome_content }]
+              : prev
+          );
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to fetch /api/init:", err);
+      });
+  }, []);
+
+  useEffect(() => {
+    loadPortalInit();
+  }, [loadPortalInit]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRouteMode(detectRouteMode());
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const handleOpenChatPortal = useCallback(() => {
+    if (window.location.pathname !== "/") {
+      window.history.pushState({}, "", "/");
+    }
+    setRouteMode("chat");
+    loadPortalInit();
+  }, [loadPortalInit]);
+
+  const handleOpenAdminSecret = useCallback(() => {
+    if (window.location.pathname !== "/admin") {
+      window.history.pushState({}, "", "/admin");
+    }
+    setRouteMode("admin");
+  }, []);
+
+  useEffect(() => {
+    const onSecretShortcut = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && String(e.key || "").toLowerCase() === "a") {
+        e.preventDefault();
+        handleOpenAdminSecret();
+      }
+    };
+    window.addEventListener("keydown", onSecretShortcut);
+    return () => window.removeEventListener("keydown", onSecretShortcut);
+  }, [handleOpenAdminSecret]);
 
   const handleResizeStart = useCallback((e) => {
     e.preventDefault();
@@ -104,32 +171,6 @@ export default function App() {
     };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    fetch("/api/init")
-      .then((res) => res.json())
-      .then((data) => {
-        if (!active) return;
-        setInitData(data);
-        if (Array.isArray(data.prompts)) {
-          setWelcomePrompts(data.prompts);
-        }
-        if (data.welcome_content) {
-          setMessages((prev) =>
-            prev.length === 1 && prev[0].isWelcome
-              ? [{ ...prev[0], content: data.welcome_content }]
-              : prev
-          );
-        }
-      })
-      .catch((err) => {
-        console.error("Failed to fetch /api/init:", err);
-      });
-    return () => {
-      active = false;
-    };
   }, []);
 
   const scheduleAutoScroll = useCallback(() => {
@@ -398,7 +439,7 @@ export default function App() {
                           verified: metaVerified,
                           elapsedTime: metaVerified ? (evt.elapsed_time ?? null) : null,
                           cacheHit: Boolean(evt.cache_hit),
-                          contact: metaRefusal ? null : (evt.contact || null),
+                          contact: null,
                           followups: Array.isArray(evt.followups) ? evt.followups : [],
                           sources: metaRefusal ? [] : (Array.isArray(evt.sources) ? evt.sources : []),
                           query: evt.rewritten_query || trimmed,
@@ -426,7 +467,7 @@ export default function App() {
                       isStreaming: false,
                       isRefusal: doneRefusal,
                       verified: doneVerified,
-                      contact: doneRefusal ? null : (evt.contact !== undefined ? evt.contact : m.contact),
+                      contact: null,
                     };
                   })
                 );
@@ -499,6 +540,15 @@ export default function App() {
   const placeholder = initData?.input_placeholder || DEFAULT_PLACEHOLDER;
   const avatarUrl = initData?.branding?.avatar_url || "/assets/lucas_avatar.png";
 
+  if (routeMode === "admin") {
+    return (
+      <AdminDashboard
+        branding={initData?.branding}
+        onOpenChat={handleOpenChatPortal}
+      />
+    );
+  }
+
   return (
     <div
       data-testid="app-root"
@@ -528,7 +578,6 @@ export default function App() {
             : "transition-[padding] duration-[340ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
         }`}
       >
-        {/* Persistent expand sidebar button when collapsed (desktop) or always on mobile */}
         <AnimatePresence>
           {(!sidebarOpen || isMobile) && (
             <motion.button
@@ -549,7 +598,6 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* Scrollable main chat viewport */}
         <main
           ref={scrollContainerRef}
           onScroll={handleMainScroll}
@@ -558,7 +606,10 @@ export default function App() {
           }`}
         >
           <div className="max-w-[820px] mx-auto w-full">
-            <HeroHeader branding={initData?.branding} />
+            <HeroHeader
+              branding={initData?.branding}
+              onSecretAdmin={handleOpenAdminSecret}
+            />
 
             <div className="mt-2">
               {messages.map((msg) => (
@@ -587,7 +638,6 @@ export default function App() {
           </div>
         </main>
 
-        {/* Floating scroll-to-bottom button when user scrolled up during conversation */}
         <AnimatePresence>
           {showScrollBottomBtn && messages.length > 1 && (
             <motion.button
@@ -607,7 +657,6 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* Bottom sticky chat input */}
         <div
           className="shrink-0 w-full px-3 sm:px-5 pt-3 pb-4"
           style={{

@@ -1413,10 +1413,10 @@ st.markdown(f"""
     </div>
     <div class="header-center-text">
       <div class="vlute-portal-title">
-        {avatar_img_html}LUCAS – TRỢ LÝ QUY CHẾ & HỌC VỤ VLUTE
+        {avatar_img_html}LUCAS – TRỢ LÝ AI CÔNG TÁC ĐÀO TẠO
       </div>
       <div class="vlute-portal-subtitle">
-        Hệ thống tra cứu từ văn bản chính thức của Nhà trường
+        Hệ thống AI tra cứu tuyển sinh, chương trình đào tạo, học phí & học vụ VLUTE
       </div>
     </div>
     <div class="header-right-spacer"></div>

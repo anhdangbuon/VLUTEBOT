@@ -19,14 +19,15 @@ const BADGE_CONFIG = {
   },
 };
 
-export default function HeroHeader({ branding }) {
-  const title = branding?.title || "LUCAS – TRỢ LÝ QUY CHẾ & HỌC VỤ VLUTE";
+export default function HeroHeader({ branding, onSecretAdmin }) {
+  const title = branding?.title || "LUCAS – TRỢ LÝ AI CÔNG TÁC ĐÀO TẠO";
   const subtitle =
-    branding?.subtitle || "Hệ thống tra cứu từ văn bản chính thức của Nhà trường";
+    branding?.subtitle ||
+    "Hệ thống AI tra cứu tuyển sinh, chương trình đào tạo, học phí & học vụ VLUTE";
   const logoUrl = branding?.logo_url || "/assets/logo_vlute.png";
   const avatarUrl = branding?.avatar_url || "/assets/lucas_avatar.png";
   const badges = branding?.badges || [
-    { id: "search", label: "Tra cứu học vụ", variant: "primary" },
+    { id: "search", label: "Tra cứu đào tạo & tuyển sinh", variant: "primary" },
     { id: "official", label: "Văn bản chính thức", variant: "official" },
     { id: "verified", label: "Trả lời có căn cứ", variant: "verified" },
   ];
@@ -42,13 +43,15 @@ export default function HeroHeader({ branding }) {
           background: "linear-gradient(135deg, #005a30 0%, #00733c 100%)",
         }}
       >
-        <div className="w-[54px] md:w-[72px] flex items-center justify-start shrink-0">
+        <div className="w-[52px] md:w-[72px] flex items-center justify-start shrink-0">
           <img
             src={logoUrl}
             alt="Logo VLUTE"
+            data-testid="hero-vlute-logo"
             width={66}
             height={66}
-            className="w-[48px] h-[48px] md:w-[66px] md:h-[66px] object-contain shrink-0 block transition-transform duration-200 hover:scale-105"
+            onDoubleClick={onSecretAdmin}
+            className="w-[48px] h-[48px] md:w-[66px] md:h-[66px] object-contain shrink-0 block select-none transition-transform duration-200 hover:scale-105"
             style={{ filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.3))" }}
           />
         </div>
@@ -62,14 +65,16 @@ export default function HeroHeader({ branding }) {
               height={56}
               className="w-[40px] h-[40px] md:w-[56px] md:h-[56px] rounded-full object-cover shrink-0 shadow-[0_3px_8px_rgba(0,0,0,0.25)]"
             />
-            <span className="break-words">{title}</span>
+            <span data-testid="hero-banner-title" className="break-words">
+              {title}
+            </span>
           </div>
           <p className="text-[0.75rem] md:text-[0.88rem] text-[#ecfdf5] mt-1 font-medium leading-[1.35]">
             {subtitle}
           </p>
         </div>
 
-        <div className="hidden md:block md:w-[72px] shrink-0" aria-hidden="true" />
+        <div className="w-[52px] md:w-[72px] shrink-0" aria-hidden="true" />
       </motion.header>
 
       <div className="flex flex-wrap items-center justify-center gap-2.5 mb-3.5 w-full">

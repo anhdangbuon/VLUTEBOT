@@ -1,0 +1,5 @@
+{
+  "active_model": "openai/gpt-oss-120b",
+  "top_k": 8,
+  "updated_at": "2026-12-03T21:54:42"
+}

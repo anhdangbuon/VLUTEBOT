@@ -109,7 +109,7 @@ function SidebarContent({
   const logoUrl = branding?.logo_url || "/assets/logo_vlute.png";
   const uniLine1 = branding?.university_line_1 || "TRƯỜNG ĐẠI HỌC";
   const uniLine2 = branding?.university_line_2 || "CNKT VĨNH LONG";
-  const uniUnit = branding?.university_unit || "QUẢN LÝ ĐÀO TẠO & HỌC VỤ";
+  const uniUnit = branding?.university_unit || "CÔNG TÁC ĐÀO TẠO & TUYỂN SINH";
   const address =
     branding?.address || "Số 73 Nguyễn Huệ, Phường Long Châu, Tỉnh Vĩnh Long";
   const copyrightTitle =
@@ -135,7 +135,7 @@ function SidebarContent({
           className="w-full flex items-center justify-between gap-2 bg-[#141a1d] border border-[#2b3b42] rounded-[8px] min-h-[46px] px-4 py-2"
         >
           <div className="text-[#b8c7ce] text-[0.73rem] font-bold tracking-[0.3px] uppercase whitespace-nowrap truncate">
-            BẢNG ĐIỀU KHIỂN HỌC VỤ
+            BẢNG ĐIỀU KHIỂN ĐÀO TẠO
           </div>
           <button
             type="button"
